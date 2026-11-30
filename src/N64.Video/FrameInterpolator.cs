@@ -140,7 +140,7 @@ public sealed class FrameInterpolator
     /// scroll every game frame (water, lava, clouds) are blended like the matrices. Empty = use the frame's own.</summary>
     public ReadOnlySpan<DrawState> States()
     {
-        if (!_lastInterpolated) return default;
+        if (!_lastInterpolated || DebugNoScroll) return default;
         int ns = _cur.States.Count;
         if (_statesOut.Length < ns) _statesOut = new DrawState[Math.Max(ns, 256) * 2];
         System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_cur.States).CopyTo(_statesOut);
@@ -156,9 +156,13 @@ public sealed class FrameInterpolator
         return _statesOut.AsSpan(0, ns);
     }
 
-    private static TextureBinding ScrollBlend(in TextureBinding a, in TextureBinding b, float t)
+    private TextureBinding ScrollBlend(in TextureBinding a, in TextureBinding b, float t)
     {
         if (a.TextureId < 0 || b.TextureId < 0 || a.Width != b.Width || a.Height != b.Height) return b;
+        // Only the same texture scrolls: draws are paired by matrix, combiner and order, and when the game culls a
+        // different set of room pieces the order shifts, pairing a piece with another piece's texture origin.
+        if (a.TextureId >= _prev.Textures.Count || b.TextureId >= _cur.Textures.Count ||
+            _prev.Textures[a.TextureId].Hash != _cur.Textures[b.TextureId].Hash) return b;
         var r = b;
         r.Sl = Scroll(a.Sl, b.Sl, b.MaskS != 0 ? 1 << b.MaskS : b.Width, t);
         r.Tl = Scroll(a.Tl, b.Tl, b.MaskT != 0 ? 1 << b.MaskT : b.Height, t);
@@ -237,10 +241,10 @@ public sealed class FrameInterpolator
             if (j >= 0)
             {
                 var p = _prev.Matrices[j];
-                c.ModelView = Blend(p.ModelView, c.ModelView, tf, TeleportDistance);
-                c.Projection = BlendProjection(p, c, tf);
+                if (!DebugNoModel) c.ModelView = Blend(p.ModelView, c.ModelView, tf, TeleportDistance);
+                if (!DebugNoCamera) c.Projection = BlendProjection(p, c, tf);
             }
-            else if (i > 0)
+            else if (i > 0 && !DebugNoFollow)
             {
                 // Unmatched geometry (new actor, effect) still moves with the camera.
                 c.Projection = CameraFor(c.Projection, tf);
@@ -249,6 +253,70 @@ public sealed class FrameInterpolator
         }
         return _out.AsSpan(0, n);
     }
+
+    /// <summary>Diagnostics: for each matrix of the current frame, how its camera is blended on in-between frames
+    /// (M = matched pair, C = unmatched but follows a matched camera, S = unmatched and snapped to the new camera).</summary>
+    public string DescribeMatches()
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append($"interp: cut {_cameraCut}, prev {_hasPrev}, interval {_interval}; ");
+        int m = 0, cam = 0, snap = 0;
+        var snapped = new List<int>();
+        for (int i = 1; i < _cur.Matrices.Count; i++)
+        {
+            if (_match[i] >= 0) { m++; continue; }
+            bool found = false;
+            for (int k = 1; k < _cur.Matrices.Count && !found; k++)
+                found = _match[k] >= 0 && _cur.Matrices[k].Projection == _cur.Matrices[i].Projection;
+            if (found) cam++; else { snap++; snapped.Add(i); }
+        }
+        sb.Append($"matched {m}, camera-follow {cam}, snapped {snap} [{string.Join(",", snapped.Take(40))}]");
+        // Matched pairs whose model matrices differ most (a wrong pairing shows up as a big jump).
+        var jumps = new List<(float D, int I, int J)>();
+        for (int i = 1; i < _cur.Matrices.Count; i++)
+        {
+            int j = _match[i];
+            if (j < 0) continue;
+            float d = Vector3.Distance(_cur.Matrices[i].ModelView.Translation, _prev.Matrices[j].ModelView.Translation);
+            jumps.Add((d, i, j));
+        }
+        sb.Append("; biggest moves: " + string.Join(" ", jumps.OrderByDescending(x => x.D).Take(6)
+            .Select(x => $"{x.I}<-{x.J}:{x.D:F0} key {_cur.Matrices[x.I].Key:X}/{_cur.Matrices[x.I].VertexAddress:X6}")));
+        // Matched pairs whose projections (cameras) differ most, relative to the projection's size.
+        var projDiffs = new List<(float D, int I, int J)>();
+        for (int i = 1; i < _cur.Matrices.Count; i++)
+        {
+            int j = _match[i];
+            if (j < 0) continue;
+            var a = _prev.Matrices[j].Projection; var b = _cur.Matrices[i].Projection;
+            float diff = 0, norm = 0;
+            for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) { diff += (a[r, c] - b[r, c]) * (a[r, c] - b[r, c]); norm += b[r, c] * b[r, c]; }
+            projDiffs.Add((norm > 0 ? MathF.Sqrt(diff / norm) : 0, i, j));
+        }
+        // Pairs whose split (view + perspective) blend lands far from the plain blend of the two cameras.
+        var bad = new List<string>();
+        for (int i = 1; i < _cur.Matrices.Count; i++)
+        {
+            int j = _match[i];
+            if (j < 0) continue;
+            var pp = _prev.Matrices[j]; var cc = _cur.Matrices[i];
+            if (!(pp.HasSplit && cc.HasSplit)) continue;
+            var r = BlendProjection(pp, cc, 0.5f);
+            var l = Matrix4x4.Lerp(pp.Projection, cc.Projection, 0.5f);
+            float dev = 0, span = 0, norm = 0;
+            for (int rr = 0; rr < 4; rr++) for (int k = 0; k < 4; k++)
+            { dev += (r[rr, k] - l[rr, k]) * (r[rr, k] - l[rr, k]); span += (pp.Projection[rr, k] - cc.Projection[rr, k]) * (pp.Projection[rr, k] - cc.Projection[rr, k]); norm += cc.Projection[rr, k] * cc.Projection[rr, k]; }
+            if (dev > 4 * span + 1e-6f * norm) bad.Add($"{i}<-{j}:dev {MathF.Sqrt(dev / norm):F3} span {MathF.Sqrt(span / norm):F3} vtx {cc.VertexAddress:X6}");
+        }
+        sb.Append($"; split blends off the camera path: {bad.Count} [{string.Join(" ", bad.Take(5))}]");
+        sb.Append("; biggest camera differences: " + string.Join(" ", projDiffs.OrderByDescending(x => x.D).Take(5)
+            .Select(x => $"{x.I}<-{x.J}:{x.D:F3} split {_prev.Matrices[x.J].HasSplit}/{_cur.Matrices[x.I].HasSplit} vtx {_cur.Matrices[x.I].VertexAddress:X6}")));
+        return sb.ToString();
+    }
+
+    // ZELDA64_INTERP_DEBUG=nomodel,nofollow,noscroll switches parts of the interpolation off (bisecting glitches).
+    private static readonly string DebugFlags = Environment.GetEnvironmentVariable("ZELDA64_INTERP_DEBUG") ?? "";
+    private static readonly bool DebugNoModel = DebugFlags.Contains("nomodel"), DebugNoFollow = DebugFlags.Contains("nofollow"), DebugNoScroll = DebugFlags.Contains("noscroll"), DebugNoCamera = DebugFlags.Contains("nocamera");
 
     private Matrix4x4 CameraFor(Matrix4x4 curProj, float t)
     {
@@ -268,7 +336,15 @@ public sealed class FrameInterpolator
     private static Matrix4x4 BlendProjection(in MatrixPair p, in MatrixPair c, float t)
     {
         if (p.HasSplit && c.HasSplit)
+        {
+            // Blend the camera itself (eye position + orientation = the inverse view), not the view matrix: the
+            // view's translation is the eye rotated into camera space, so blending it while the camera turns swings
+            // the in-between eye off its path (into Link when the camera orbits him).
+            if (Matrix4x4.Invert(p.View, out var camA) && Matrix4x4.Invert(c.View, out var camB) &&
+                Matrix4x4.Invert(Blend(camA, camB, t, float.MaxValue), out var view))
+                return view * Matrix4x4.Lerp(p.Perspective, c.Perspective, t);
             return Blend(p.View, c.View, t, float.MaxValue) * Matrix4x4.Lerp(p.Perspective, c.Perspective, t);
+        }
         return Matrix4x4.Lerp(p.Projection, c.Projection, t);
     }
 

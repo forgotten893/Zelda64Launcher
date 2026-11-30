@@ -355,14 +355,19 @@ public sealed partial class GfxHle
     /// so triangles and culled display lists there are kept.</summary>
     public float WideClipX { get; set; } = 1;
 
+    /// <summary>Extra room around the view when deciding what is off screen (display-list culling): in-between
+    /// frames look slightly to where the camera was, and geometry culled against the real camera would leave holes
+    /// at the screen edges there.</summary>
+    public float CullMargin { get; set; } = 1;
+
     private int ClipCode(Vector4 c)
     {
         int f = 0;
-        float wx = c.W * WideClipX;
+        float wx = c.W * WideClipX * CullMargin, wy = c.W * CullMargin;
         if (c.X < -wx) f |= 1;
         if (c.X > wx) f |= 2;
-        if (c.Y < -c.W) f |= 4;
-        if (c.Y > c.W) f |= 8;
+        if (c.Y < -wy) f |= 4;
+        if (c.Y > wy) f |= 8;
         if (c.Z > c.W) f |= 16;
         if (c.W <= 0) f |= 32;
         return f;

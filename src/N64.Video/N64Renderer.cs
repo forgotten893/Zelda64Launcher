@@ -439,6 +439,7 @@ public sealed unsafe class N64Renderer : IDisposable
                 continue;
             }
             if (call.VertexCount == 0) continue;
+            if (callIndex >= DebugSkipFrom && callIndex <= DebugSkipTo) continue;
             var target = GetTarget(info);
             target.LastUsed = _renderNumber;
             if (!ReferenceEquals(target, current))
@@ -543,6 +544,10 @@ public sealed unsafe class N64Renderer : IDisposable
     }
 
     private readonly HashSet<int> _blankSidesAfter = [];
+    // ZELDA64_SKIP_CALLS=first-last: don't draw those calls (bisecting rendering glitches).
+    private static readonly (int, int) DebugSkip = Environment.GetEnvironmentVariable("ZELDA64_SKIP_CALLS") is { } sk && sk.Split('-') is [var s0, var s1] ? (int.Parse(s0), int.Parse(s1)) : (-1, -2);
+    private static int DebugSkipFrom => DebugSkip.Item1;
+    private static int DebugSkipTo => DebugSkip.Item2;
 
     /// <summary>Whether the colour combiner reads TEXEL0 (1) or TEXEL1 (2) in the cycles in use.</summary>
     private static bool CombinerUses(in DrawState s, int texel)

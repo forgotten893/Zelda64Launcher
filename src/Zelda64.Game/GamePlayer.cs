@@ -18,6 +18,8 @@ public sealed class PlayerOptions
     public bool? Fullscreen;
     /// <summary>Test switch: widescreen on (not saved) in a 16:9 window.</summary>
     public bool Widescreen;
+    /// <summary>Test switch: frame interpolation forced on/off for this run (not saved).</summary>
+    public bool? Interpolation;
     public bool Benchmark;
     /// <summary>Thumbnail every N fields into contact sheets (0 = off; defaults to 4 when --capture-dir is given).</summary>
     public int SheetEvery = -1;
@@ -52,6 +54,7 @@ public sealed class PlayerOptions
                 case "--windowed": o.Fullscreen = false; break;
                 case "--benchmark": o.Benchmark = true; break;
                 case "--widescreen": o.Widescreen = true; break;
+                case "--interpolation": o.Interpolation = Next() is "on" or "1" or "true"; break;
                 case "--sheet-every": o.SheetEvery = int.Parse(Next()); break;
                 case "--load-state": o.LoadState = Next(); break;
                 case "--open-menu-at": o.OpenMenuAt = long.Parse(Next()); break;
@@ -117,6 +120,7 @@ public static class GamePlayer
         Log.Info($"Save: {savePath}{(save != null ? "" : " (new)")}");
 
         if (opt.Widescreen) settings.Widescreen = true;
+        if (opt.Interpolation is { } forceInterp) settings.Interpolation = forceInterp;
         using var window = new GameWindow($"{game.ShortName}{(hackId != null ? $" - {hackId}" : "")}", opt.Widescreen ? 1706 : 1280, 960,
             opt.Fullscreen ?? settings.Fullscreen);
         using var vk = new VulkanContext(window, game.ShortName, settings.VSync);
@@ -338,6 +342,7 @@ public static class GamePlayer
                 lastExtentHeight = vf.Extent.Height;
                 renderer.WideAspect = settings.Widescreen ? (float)vf.Extent.Width / Math.Max(1, vf.Extent.Height) : 0;
                 gfx.WideClipX = renderer.PadFor(320) > 0 ? Math.Min(renderer.WideAspect, 32f / 9f) * 0.75f : 1;
+                gfx.CullMargin = interpolate ? 1.5f : 1f;
                 foreach (var pf in pendingFrames) renderer.RenderOffscreen(pf, vf.Extent.Height);
                 pendingFrames.Clear();
                 var frame = interp.Current;
@@ -367,7 +372,7 @@ public static class GamePlayer
                     string capName = Path.Combine(captureDir, $"{game.Id}{(hackId != null ? "-" + hackId : "")}-field{f}");
                     vk.RequestCapture(capName + ".png");
                     if (interp.Current != null) File.WriteAllText(capName + ".txt", $"VI origin {machine.ViOrigin:X6} width {machine.ViWidth} fmt {machine.ViFormat}\n" +
-                        $"bg sources [{string.Join(",", gfx.BgSources.Select(a => a.ToString("X6")))}] framebuffers [{string.Join(",", gfx.KnownFramebuffers.Select(kv => $"{kv.Key.Address:X6}:{kv.Key.Width}x{kv.Value.Height}"))}]\n" + interp.Current.Dump());
+                        $"{interp.DescribeMatches()}\n" + $"bg sources [{string.Join(",", gfx.BgSources.Select(a => a.ToString("X6")))}] framebuffers [{string.Join(",", gfx.KnownFramebuffers.Select(kv => $"{kv.Key.Address:X6}:{kv.Key.Width}x{kv.Value.Height}"))}]\n" + interp.Current.Dump());
                     dumpTargetAt = capName;
                 }
                 vk.EndFrame(vf);
