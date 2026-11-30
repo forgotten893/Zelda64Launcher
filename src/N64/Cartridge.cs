@@ -116,6 +116,21 @@ public sealed class Cartridge
         }
     }
 
+    internal void WriteState(BinaryWriter w)
+    {
+        w.Write(Save.Length); w.Write(Save);
+        w.Write((int)_flashMode); w.Write(_flashStatus); w.Write(_flashOffset); w.Write(_flashPage);
+    }
+
+    internal void ReadState(BinaryReader r)
+    {
+        int n = r.ReadInt32();
+        var data = r.ReadBytes(n);
+        Array.Copy(data, Save, Math.Min(n, Save.Length));
+        _flashMode = (FlashMode)r.ReadInt32(); _flashStatus = r.ReadUInt64(); _flashOffset = r.ReadUInt32();
+        r.ReadExactly(_flashPage);
+    }
+
     /// <summary>PI DMA from the save domain into RDRAM.</summary>
     public void DmaRead(uint offset, byte[] dst, uint dstAddr, int length)
     {

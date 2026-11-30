@@ -238,6 +238,100 @@ public sealed partial class GfxHle
 
     private static float ShiftScale(int shift) => shift == 0 ? 1f : shift <= 10 ? 1f / (1 << shift) : 1 << (16 - shift);
 
+    // ------------------------------------------------------------------ S2DEX backgrounds
+    /// <summary>G_BG_COPY / G_BG_1CYC: draws a whole background image straight from RDRAM (pre-rendered rooms).
+    /// uObjBg: imageX u10.5, imageW u10.2, frameX s10.2, frameW u10.2, imageY, imageH, frameY, frameH, imagePtr,
+    /// imageLoad, imageFmt, imageSiz, imagePal, imageFlip, then (scaled form) scaleW/scaleH u5.10.</summary>
+    private void BgRect(uint obj, bool copy)
+    {
+        ushort U16(uint o) => (ushort)(_ram[(obj + o) & 0x7FFFFF] << 8 | _ram[(obj + o + 1) & 0x7FFFFF]);
+        float imageX = U16(0x00) / 32f, imageW = U16(0x02) / 4f, frameX = (short)U16(0x04) / 4f, frameW = U16(0x06) / 4f;
+        float imageY = U16(0x08) / 32f, imageH = U16(0x0A) / 4f, frameY = (short)U16(0x0C) / 4f, frameH = U16(0x0E) / 4f;
+        uint ptr = Seg(BigEndian(_ram, (obj + 0x10) & 0x7FFFFF));
+        int fmt = _ram[(obj + 0x16) & 0x7FFFFF], siz = _ram[(obj + 0x17) & 0x7FFFFF];
+        int pal = U16(0x18);
+        float scaleW = copy ? 1 : Math.Max(1, (int)U16(0x1C)) / 1024f, scaleH = copy ? 1 : Math.Max(1, (int)U16(0x1E)) / 1024f;
+        int w = (int)imageW, h = (int)imageH;
+        if (w <= 0 || h <= 0 || w > 1024 || h > 1024) return;
+
+        var tex = DecodeRdramImage(ptr, w, h, fmt, siz, pal);
+        if (!_frameTextureIds.TryGetValue(tex.Hash, out int id))
+        {
+            Frame.Textures.Add(tex);
+            id = Frame.Textures.Count - 1;
+            _frameTextureIds[tex.Hash] = id;
+        }
+        var binding = new TextureBinding
+        {
+            TextureId = id, Width = w, Height = h, ClampS = 1, ClampT = 1, ShiftScaleS = 1, ShiftScaleT = 1,
+            ClampMaxS = w - 1, ClampMaxT = h - 1,
+        };
+        if (_target < 0) SelectTargetDefault();
+        float x0 = frameX, y0 = frameY, x1 = frameX + frameW, y1 = frameY + frameH;
+        float s0 = imageX, t0 = imageY, s1 = imageX + frameW * scaleW, t1 = imageY + frameH * scaleH;
+        uint saveGeo = _geometryMode;
+        _geometryMode = 0;
+        FlushBatch();
+        var st = _state;
+        st.Tex0 = binding;
+        st.Tex1 = new TextureBinding { TextureId = -1 };
+        st.GeometryMode = 0;
+        st.Fog = default;
+        Frame.States.Add(st);
+        Frame.Calls.Add(new DrawCall { Kind = DrawKind.Triangles, FirstVertex = Frame.Vertices.Count, VertexCount = 6, StateIndex = Frame.States.Count - 1, Target = _target });
+        var c = Vector4.One;
+        GpuVertex V(float x, float y, float s, float t) => new() { Position = new Vector3(x, y, 0), Color = c, St = new Vector2(s, t), Fog = -1, Flags = 1 };
+        Frame.Vertices.Add(V(x0, y0, s0, t0)); Frame.Vertices.Add(V(x1, y0, s1, t0)); Frame.Vertices.Add(V(x0, y1, s0, t1));
+        Frame.Vertices.Add(V(x1, y0, s1, t0)); Frame.Vertices.Add(V(x1, y1, s1, t1)); Frame.Vertices.Add(V(x0, y1, s0, t1));
+        _geometryMode = saveGeo;
+    }
+
+    private DecodedTexture DecodeRdramImage(uint addr, int w, int h, int fmt, int siz, int pal)
+    {
+        int bpp2 = Tmem.BytesPerTexelX2(siz);
+        int bytes = (w * h * bpp2 + 1) / 2;
+        var hasher = new System.IO.Hashing.XxHash64();
+        if (addr + bytes <= _ram.Length) hasher.Append(_ram.AsSpan((int)addr, bytes));
+        bool ci = fmt == Tmem.FmtCi;
+        if (ci) hasher.Append(Tmem.Mem.AsSpan(0x800, 0x800));
+        Span<int> key = [w, h, fmt, siz, pal];
+        hasher.Append(System.Runtime.InteropServices.MemoryMarshal.AsBytes(key));
+        ulong hash = hasher.GetCurrentHashAsUInt64();
+        if (_textureCache.TryGetValue(hash, out var cached)) return cached;
+        var rgba = new byte[w * h * 4];
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                int i = y * w + x;
+                byte r, g, b, a;
+                if (siz == Tmem.Siz16 && !ci)
+                {
+                    uint o = (addr + (uint)i * 2) & 0x7FFFFF;
+                    ushort v = (ushort)(_ram[o] << 8 | _ram[o + 1]);
+                    if (fmt == Tmem.FmtIa) { r = g = b = (byte)(v >> 8); a = (byte)v; }
+                    else { int r5 = v >> 11, g5 = (v >> 6) & 31, b5 = (v >> 1) & 31; r = (byte)(r5 << 3 | r5 >> 2); g = (byte)(g5 << 3 | g5 >> 2); b = (byte)(b5 << 3 | b5 >> 2); a = (byte)((v & 1) != 0 ? 255 : 0); }
+                }
+                else if (siz == Tmem.Siz8 && ci)
+                {
+                    int idx = _ram[(addr + (uint)i) & 0x7FFFFF];
+                    int ta = 0x800 + idx * 8;
+                    ushort v = (ushort)(Tmem.Mem[ta & 0xFFF] << 8 | Tmem.Mem[(ta + 1) & 0xFFF]);
+                    int r5 = v >> 11, g5 = (v >> 6) & 31, b5 = (v >> 1) & 31;
+                    r = (byte)(r5 << 3 | r5 >> 2); g = (byte)(g5 << 3 | g5 >> 2); b = (byte)(b5 << 3 | b5 >> 2); a = (byte)((v & 1) != 0 ? 255 : 0);
+                }
+                else if (siz == Tmem.Siz32)
+                {
+                    uint o = (addr + (uint)i * 4) & 0x7FFFFF;
+                    r = _ram[o]; g = _ram[o + 1]; b = _ram[o + 2]; a = _ram[o + 3];
+                }
+                else { r = g = b = a = _ram[(addr + (uint)i * bpp2 / 2) & 0x7FFFFF]; }
+                rgba[i * 4] = r; rgba[i * 4 + 1] = g; rgba[i * 4 + 2] = b; rgba[i * 4 + 3] = a;
+            }
+        var tex = new DecodedTexture { Hash = hash, Width = w, Height = h, Rgba = rgba };
+        _textureCache[hash] = tex;
+        return tex;
+    }
+
     // ------------------------------------------------------------------ rectangles
     private void FillRect(uint w0, uint w1)
     {

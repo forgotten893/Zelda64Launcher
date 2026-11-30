@@ -61,6 +61,8 @@ public sealed partial class GfxHle : IRspHle
             }
             case 2:
                 return new RspTaskResult(RaiseDp: false, Cycles: AudioTask?.Invoke(m) ?? 5000);
+            case 4: // njpgdsp: Ocarina of Time's pre-rendered backgrounds
+                return new RspTaskResult(RaiseDp: false, Cycles: JpegHle.Run(m));
             default:
                 return new RspTaskResult(RaiseDp: false, Cycles: OtherTask?.Invoke(m, type) ?? 5000);
         }
@@ -82,7 +84,8 @@ public sealed partial class GfxHle : IRspHle
 
     private static uint BigEndian(byte[] mem, uint a) => (uint)(mem[a] << 24 | mem[a + 1] << 16 | mem[a + 2] << 8 | mem[a + 3]);
 
-    private string IdentifyMicrocode(uint ucode, uint data, uint size)
+    /// <summary>Identifies a microcode by the ID string in its data section (cached per text address).</summary>
+    internal string IdentifyMicrocode(uint ucode, uint data, uint size)
     {
         if (MicrocodeNames.TryGetValue(ucode, out var known)) return known;
         string found = "unknown";

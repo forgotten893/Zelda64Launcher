@@ -27,6 +27,13 @@ public sealed class GameHooks
     public int GameMode => (int)_m.Read32(GameModeAddr & 0x1FFFFFFF);
     public int Entrance => _game.Id == "oot" ? (int)_m.Read32(SaveContext & 0x1FFFFFFF) : (int)_m.Read32(SaveContext & 0x1FFFFFFF);
 
+    /// <summary>After loading a save state: restore the play state pointer saved next to it.</summary>
+    public void Resync(uint play)
+    {
+        if (play != 0) Play = play;
+        if (GameMode == 0 && Play != 0) { InGameplay = true; if (GameplayStartedField < 0) GameplayStartedField = _m.Fields; }
+    }
+
     /// <summary>PlayState pointer captured at Play_Init (valid while in that play state).</summary>
     public uint Play { get; private set; }
 

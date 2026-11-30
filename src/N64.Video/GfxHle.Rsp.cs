@@ -41,6 +41,8 @@ public sealed partial class GfxHle
     private float _fogMul, _fogOff;
     private uint _rdpHalf1, _rdpHalf2;
 
+    private bool _s2dex;
+
     private uint Seg(uint a) => (_segments[(a >> 24) & 0xF] + (a & 0x00FFFFFF)) & 0x7FFFFF;
 
     private void ResetTaskState()
@@ -52,6 +54,7 @@ public sealed partial class GfxHle
         _geometryMode = 0;
         _numLights = 0;
         _texOn = false;
+        _s2dex = false;
         ResetRdpTaskState();
     }
 
@@ -74,6 +77,7 @@ public sealed partial class GfxHle
             uint w0 = BigEndian(_ram, pc), w1 = BigEndian(_ram, pc + 4);
             pc = (pc + 8) & 0x7FFFFF;
             byte op = (byte)(w0 >> 24);
+            if (_s2dex && op is >= 0x01 and <= 0x08) continue; // S2DEX object commands: sprites are not drawn yet
             switch (op)
             {
                 case 0x00: break; // G_NOOP
@@ -123,7 +127,15 @@ public sealed partial class GfxHle
                 case 0xDA: Mtx(w0, w1); break;
                 case 0xDB: MoveWord(w0, w1); break;
                 case 0xDC: MoveMem(w0, w1); break;
-                case 0xDD: break; // G_LOAD_UCODE: same GBI continues
+                case 0xDD: // G_LOAD_UCODE: data section address was sent in RDPHALF_1
+                {
+                    string name = IdentifyMicrocode(w1 & 0x7FFFFF, _rdpHalf1 & 0x7FFFFF, (w0 & 0xFFFF) + 1);
+                    _s2dex = name.Contains("S2DEX", StringComparison.OrdinalIgnoreCase);
+                    break;
+                }
+                case 0x09: BgRect(Seg(w1), copy: false); break; // S2DEX2 G_BG_1CYC
+                case 0x0A: BgRect(Seg(w1), copy: true); break;  // S2DEX2 G_BG_COPY
+                case 0x0B: break;                                 // S2DEX2 G_OBJ_RENDERMODE
                 case 0xDE: // G_DL
                     if (((w0 >> 16) & 1) == 0 && sp < stack.Length) stack[sp++] = pc;
                     pc = Seg(w1);

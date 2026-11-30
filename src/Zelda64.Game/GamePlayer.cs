@@ -19,6 +19,8 @@ public sealed class PlayerOptions
     public bool Benchmark;
     /// <summary>Thumbnail every N fields into contact sheets (0 = off; defaults to 4 when --capture-dir is given).</summary>
     public int SheetEvery = -1;
+    public string? LoadState;
+    public readonly List<(long Field, string Path)> SaveStates = [];
 
     public static PlayerOptions Parse(string[] args)
     {
@@ -46,6 +48,14 @@ public sealed class PlayerOptions
                 case "--windowed": o.Fullscreen = false; break;
                 case "--benchmark": o.Benchmark = true; break;
                 case "--sheet-every": o.SheetEvery = int.Parse(Next()); break;
+                case "--load-state": o.LoadState = Next(); break;
+                case "--save-state-at":
+                {
+                    string v = Next();
+                    int colon = v.IndexOf(':');
+                    o.SaveStates.Add((long.Parse(v[..colon]), v[(colon + 1)..]));
+                    break;
+                }
             }
         }
         return o;
@@ -116,6 +126,14 @@ public static class GamePlayer
         };
         var hooks = new GameHooks(game, machine);
         machine.BootHle();
+        string quickState = Path.Combine(saveDir, "quick.state");
+        if (opt.LoadState != null)
+        {
+            using var fs = File.OpenRead(opt.LoadState);
+            machine.LoadState(fs);
+            hooks.Resync(ReadPlay(opt.LoadState));
+            Log.Info($"Loaded state {opt.LoadState} at field {machine.Fields}");
+        }
         Log.Info($"Video: Vulkan on {vk.GpuName}, present mode {vk.PresentMode}, interpolation {(settings.Interpolation ? "on" : "off")}, target {settings.FrameRate}");
 
         double outputHz = settings.FrameRate switch
@@ -145,6 +163,8 @@ public static class GamePlayer
             {
                 if (e is KeyEvent { Down: true, Key: Scancode.F11 }) window.ToggleFullscreen();
                 if (e is KeyEvent { Down: true, Key: Scancode.Escape } && !window.Fullscreen) window.CloseRequested = true;
+                if (e is KeyEvent { Down: true, Key: Scancode.F5 }) { using (var fs = File.Create(quickState)) machine.SaveState(fs); WritePlay(quickState, hooks.Play); Log.Info($"Quick save state at field {machine.Fields}"); }
+                if (e is KeyEvent { Down: true, Key: Scancode.F7 } && File.Exists(quickState)) { using (var fs = File.OpenRead(quickState)) machine.LoadState(fs); hooks.Resync(ReadPlay(quickState)); Log.Info($"Quick load state (field {machine.Fields})"); fieldsAtStart = machine.Fields; emuStart = clock.Elapsed.TotalSeconds; }
                 if (e is KeyEvent { Down: true, Key: Scancode.F12 }) vk.RequestCapture(Path.Combine(captureDir, $"{game.Id}-{DateTime.Now:yyyyMMdd-HHmmss}.png"));
             }
 
@@ -193,6 +213,8 @@ public static class GamePlayer
                 vk.EndFrame(vf);
             }
 
+            foreach (var (sf, sp) in opt.SaveStates)
+                if (sf == machine.Fields && ran > 0) { using (var fs = File.Create(sp)) machine.SaveState(fs); WritePlay(sp, hooks.Play); Log.Info($"Saved state {sp} at field {sf}"); }
             if (machine.Cart.SaveDirty && machine.Fields - lastSaveCheck > 60)
             {
                 lastSaveCheck = machine.Fields;
@@ -213,6 +235,11 @@ public static class GamePlayer
         Log.Info($"Exit at field {machine.Fields}, {framesRendered} frames rendered, cpu {cpuTime.Elapsed.TotalSeconds:F1} s");
         return 0;
     }
+
+    // The play state pointer lives beside a save state (needed for the gameplay hooks after loading it).
+    private static void WritePlay(string statePath, uint play) => File.WriteAllText(statePath + ".play", play.ToString("X8"));
+    private static uint ReadPlay(string statePath) =>
+        File.Exists(statePath + ".play") ? Convert.ToUInt32(File.ReadAllText(statePath + ".play").Trim(), 16) : 0;
 
     private static void WriteSave(string path, byte[] data)
     {
