@@ -43,6 +43,9 @@ Interview answers referred to as Q1-Q11 (round 1), R1-R6 (round 2), S1-S3 (round
 | G10 | Scrolling textures: each textured 3D draw is paired with its counterpart in the previous frame (model key + combiner + order) and the tile origin is blended, wrapping at the mask period; jumps over 32 texels snap. | Water/lava/cloud scrolls otherwise step at 20 FPS. |
 | G11 | 60 FPS output is exact (measured 60.0); with V-Sync on at the display's own refresh rate the frame pacer doesn't sleep, V-Sync paces. At the 120 FPS setting the owner's PC shows ~113-115: their NVIDIA driver caps frames at 116 for G-Sync (owner confirmed), so that is the expected ceiling there. | Measured; 120 is an optional higher target. |
 
+| G12 | Orthographic projections (HUD) clamp screen Z instead of clipping it. | The RSP clamps Z; OoT's beating heart sits at z = -1.4 in its ortho projection and was clipped (2 of 3 hearts showed). |
+| G13 | Not emulated yet: copying framebuffers into textures (CPU or RDP reading back what was drawn) and S2DEX object sprites. | Not needed for the tested gameplay, pause screen or menus; effects that depend on them may look different. |
+
 ## Audio
 
 | # | Decision | Reason |

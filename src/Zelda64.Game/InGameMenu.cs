@@ -103,9 +103,11 @@ public sealed class InGameMenu : IDisposable
         if (ToastVisible)
         {
             using var bg = new SKPaint { Color = new SKColor(0, 0, 0, 190), IsAntialias = true };
+            // Bottom centre: the games' HUD lives along the top edge.
             float tw = small.MeasureText(Toast!);
-            c.DrawRoundRect(new SKRect(30, 30, 70 + tw, 90), 12, 12, bg);
-            c.DrawText(Toast!, 50, 70, small, white);
+            float tx = (w - tw) / 2;
+            c.DrawRoundRect(new SKRect(tx - 20, 870, tx + tw + 20, 930), 12, 12, bg);
+            c.DrawText(Toast!, tx, 910, small, white);
         }
         Layer.EndDraw();
         return true;
