@@ -451,10 +451,11 @@ public sealed unsafe class N64Renderer : IDisposable
                 _vk.CmdBindDescriptorSets(cmd, PipelineBindPoint.Graphics, _layout, 0, 1, &s0, 0, null);
             }
             var state = stateOverride.IsEmpty ? frame.States[call.StateIndex] : stateOverride[call.StateIndex];
-            foreach (uint fb in (ReadOnlySpan<uint>)[state.Tex0.FramebufferAddress, state.Tex1.FramebufferAddress])
+            for (int ti = 0; ti < 2; ti++)
             {
-                if (fb == 0) continue;
-                var srcT = FindByAddress(fb);
+                ref readonly var tb = ref ti == 0 ? ref state.Tex0 : ref state.Tex1;
+                if (tb.FramebufferAddress == 0) continue;
+                var srcT = FindByAddress(tb.FramebufferAddress, tb.FramebufferWidth);
                 if (srcT == null || srcT.SnapValid) continue;
                 _vk.CmdEndRendering(cmd);
                 Snapshot(cmd, srcT);
@@ -620,14 +621,15 @@ public sealed unsafe class N64Renderer : IDisposable
     {
         if (b.FramebufferAddress != 0)
         {
-            var t = FindByAddress(b.FramebufferAddress);
+            var t = FindByAddress(b.FramebufferAddress, b.FramebufferWidth);
             return t != null && t.Snap.Handle != 0 ? t.SnapView : _white.View;
         }
         return ViewFor(frame, b.TextureId);
     }
 
-    private Target? FindByAddress(uint address)
+    private Target? FindByAddress(uint address, int width)
     {
+        if (width > 0) return _targets.TryGetValue((address, width), out var exact) && !exact.Fresh ? exact : null;
         foreach (var t in _targets.Values) if (t.Address == address && !t.Fresh) return t;
         return null;
     }
@@ -752,7 +754,7 @@ public sealed unsafe class N64Renderer : IDisposable
     /// (RGBA8 little-endian per pixel), or null when there is none.</summary>
     public (int Width, int Height, uint[] Pixels)? ReadTarget(uint address)
     {
-        var t = FindByAddress(address);
+        var t = FindByAddress(address, 0);
         if (t == null) return null;
         int w = t.Width, h = Math.Min(t.Height, 240);
         return (w, h, ReadPixels(t, w, h).ToArray());
@@ -793,15 +795,15 @@ public sealed unsafe class N64Renderer : IDisposable
     /// image into a flat colour while the game is busy and sends no new frames).</summary>
     public static bool ReadsOwnTargets(DrawFrame frame)
     {
-        HashSet<uint>? read = null;
+        HashSet<(uint, int)>? read = null;
         foreach (var st in frame.States)
         {
-            if (st.Tex0.FramebufferAddress != 0) (read ??= []).Add(st.Tex0.FramebufferAddress);
-            if (st.Tex1.FramebufferAddress != 0) (read ??= []).Add(st.Tex1.FramebufferAddress);
+            if (st.Tex0.FramebufferAddress != 0) (read ??= []).Add((st.Tex0.FramebufferAddress, st.Tex0.FramebufferWidth));
+            if (st.Tex1.FramebufferAddress != 0) (read ??= []).Add((st.Tex1.FramebufferAddress, st.Tex1.FramebufferWidth));
         }
         if (read == null) return false;
         foreach (var call in frame.Calls)
-            if (call.Kind != DrawKind.ClearDepth && call.VertexCount > 0 && read.Contains(frame.Targets[call.Target].Address)) return true;
+            if (call.Kind != DrawKind.ClearDepth && call.VertexCount > 0 && read.Contains((frame.Targets[call.Target].Address, frame.Targets[call.Target].Width))) return true;
         return false;
     }
 

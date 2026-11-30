@@ -367,7 +367,7 @@ public static class GamePlayer
                     string capName = Path.Combine(captureDir, $"{game.Id}{(hackId != null ? "-" + hackId : "")}-field{f}");
                     vk.RequestCapture(capName + ".png");
                     if (interp.Current != null) File.WriteAllText(capName + ".txt", $"VI origin {machine.ViOrigin:X6} width {machine.ViWidth} fmt {machine.ViFormat}\n" +
-                        $"bg sources [{string.Join(",", gfx.BgSources.Select(a => a.ToString("X6")))}] framebuffers [{string.Join(",", gfx.KnownFramebuffers.Select(kv => $"{kv.Key:X6}:{kv.Value.Width}"))}]\n" + interp.Current.Dump());
+                        $"bg sources [{string.Join(",", gfx.BgSources.Select(a => a.ToString("X6")))}] framebuffers [{string.Join(",", gfx.KnownFramebuffers.Select(kv => $"{kv.Key.Address:X6}:{kv.Key.Width}x{kv.Value.Height}"))}]\n" + interp.Current.Dump());
                     dumpTargetAt = capName;
                 }
                 vk.EndFrame(vf);

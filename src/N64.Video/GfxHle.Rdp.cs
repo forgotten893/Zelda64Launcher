@@ -21,31 +21,42 @@ public sealed partial class GfxHle
     private readonly Dictionary<ulong, DecodedTexture> _textureCache = [];
     private readonly Dictionary<ulong, int> _frameTextureIds = [];
 
-    /// <summary>Colour images ever drawn into (address -> width, size); texture loads from them are framebuffer reads.</summary>
-    private readonly Dictionary<uint, (int Width, int Size)> _framebuffers = [];
+    /// <summary>Colour images ever drawn into, keyed by (address, width): the same memory can hold images of
+    /// different widths (OoT draws Link for the equipment screen into the main framebuffer's memory as a 64-wide
+    /// image). Value: pixel size and the rows drawn. Texture loads from them are framebuffer reads.</summary>
+    private readonly Dictionary<(uint Address, int Width), (int Size, int Height)> _framebuffers = [];
     /// <summary>Source addresses of S2DEX background draws this frame (diagnostics).</summary>
     public readonly List<uint> BgSources = [];
-    public IReadOnlyDictionary<uint, (int Width, int Size)> KnownFramebuffers => _framebuffers;
+    public IReadOnlyDictionary<(uint Address, int Width), (int Size, int Height)> KnownFramebuffers => _framebuffers;
+
+    private void RegisterFramebuffer()
+    {
+        int h = Math.Clamp((int)MathF.Ceiling(_state.Scissor.W), 1, 240);
+        if (_framebuffers.TryGetValue((_cimgAddr, _cimgWidth), out var old)) h = Math.Max(h, old.Height);
+        _framebuffers[(_cimgAddr, _cimgWidth)] = (_cimgSize, h);
+    }
 
     /// <summary>What the last load into each TMEM address read: its RDRAM source, and when that lies in a
     /// framebuffer, which one and the framebuffer texel that TMEM column 0 / row 0 holds. Keyed by TMEM address
     /// because games load through one tile (G_TX_LOADTILE) and draw with another that shares the address.</summary>
-    private readonly Dictionary<int, (uint Source, uint Fb, int FbWidth, int X, int Y)> _tmemLoads = [];
+    private readonly Dictionary<int, (uint Source, uint Fb, int FbWidth, int FbHeight, int X, int Y)> _tmemLoads = [];
 
     private void MarkLoad(in Tile tile, int loadS, int loadT)
     {
-        uint fb = 0; int fbw = 0, x = 0, y = 0;
-        foreach (var (addr, (w, siz)) in _framebuffers)
+        uint fb = 0; int fbw = 0, fbh = 0, x = 0, y = 0;
+        foreach (var ((addr, w), (siz, height)) in _framebuffers)
         {
+            // Only an image of the same width is the one being read (the load walks rows of that width).
+            if (w != _timgWidth) continue;
             int bpp = siz == 3 ? 4 : 2;
-            uint end = addr + (uint)(w * 240 * bpp);
+            uint end = addr + (uint)(w * height * bpp);
             if (_timgAddr < addr || _timgAddr >= end) continue;
             int idx = (int)(_timgAddr - addr) / bpp;
-            fb = addr; fbw = w;
+            fb = addr; fbw = w; fbh = height;
             x = idx % w + loadS; y = idx / w + loadT;
             break;
         }
-        _tmemLoads[tile.TmemAddr] = (_timgAddr, fb, fbw, x, y);
+        _tmemLoads[tile.TmemAddr] = (_timgAddr, fb, fbw, fbh, x, y);
     }
 
     public int CycleType => (int)((_state.OtherModeH >> 20) & 3);
@@ -188,7 +199,7 @@ public sealed partial class GfxHle
         if (_target < 0) SelectTargetDefault();
         // Anything drawn as colour makes this image a framebuffer, even the z-buffer's memory (MM saves its
         // pause background there); later texture/background reads from it then sample the GPU copy.
-        _framebuffers[_cimgAddr] = (_cimgWidth, _cimgSize);
+        RegisterFramebuffer();
         BindTextures();
         _state.GeometryMode = _geometryMode;
         _state.Fog = new Vector2(_fogMul, _fogOff);
@@ -246,9 +257,9 @@ public sealed partial class GfxHle
             return new TextureBinding
             {
                 TextureId = -1, FramebufferAddress = load.Fb, FramebufferWidth = load.FbWidth,
-                Width = load.FbWidth, Height = 240, Sl = tile.Sl / 4f - load.X, Tl = tile.Tl / 4f - load.Y,
+                Width = load.FbWidth, Height = load.FbHeight, Sl = tile.Sl / 4f - load.X, Tl = tile.Tl / 4f - load.Y,
                 ClampS = 1, ClampT = 1, ShiftScaleS = ShiftScale(tile.ShiftS), ShiftScaleT = ShiftScale(tile.ShiftT),
-                ClampMaxS = load.FbWidth - 1, ClampMaxT = 239,
+                ClampMaxS = load.FbWidth - 1, ClampMaxT = load.FbHeight - 1,
             };
         }
         int sizeW = ((tile.Sh - tile.Sl) >> 2) + 1, sizeH = ((tile.Th - tile.Tl) >> 2) + 1;
@@ -300,7 +311,7 @@ public sealed partial class GfxHle
         if (w <= 0 || h <= 0 || w > 1024 || h > 1024) return;
 
         TextureBinding binding;
-        if (_framebuffers.TryGetValue(ptr, out var fbInfo) && fbInfo.Width == w)
+        if (_framebuffers.ContainsKey((ptr, w)))
         {
             // The background image is a framebuffer the game drew earlier (pause-screen capture): sample the GPU copy.
             binding = new TextureBinding
@@ -326,7 +337,7 @@ public sealed partial class GfxHle
         }
         BgSources.Add(ptr);
         if (_target < 0) SelectTargetDefault();
-        _framebuffers[_cimgAddr] = (_cimgWidth, _cimgSize);
+        RegisterFramebuffer();
         float x0 = frameX, y0 = frameY, x1 = frameX + frameW, y1 = frameY + frameH;
         float s0 = imageX, t0 = imageY, s1 = imageX + frameW * scaleW, t1 = imageY + frameH * scaleH;
         uint saveGeo = _geometryMode;
