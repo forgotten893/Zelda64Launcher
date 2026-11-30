@@ -351,11 +351,16 @@ public sealed partial class GfxHle
         }
     }
 
-    private static int ClipCode(Vector4 c)
+    /// <summary>Widescreen: how far past the 4:3 edges (as a multiple of the half width) geometry is still visible,
+    /// so triangles and culled display lists there are kept.</summary>
+    public float WideClipX { get; set; } = 1;
+
+    private int ClipCode(Vector4 c)
     {
         int f = 0;
-        if (c.X < -c.W) f |= 1;
-        if (c.X > c.W) f |= 2;
+        float wx = c.W * WideClipX;
+        if (c.X < -wx) f |= 1;
+        if (c.X > wx) f |= 2;
         if (c.Y < -c.W) f |= 4;
         if (c.Y > c.W) f |= 8;
         if (c.Z > c.W) f |= 16;

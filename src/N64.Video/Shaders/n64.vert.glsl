@@ -16,7 +16,8 @@ struct State {
 };
 layout(std430, set = 0, binding = 1) readonly buffer States { State states[]; };
 
-layout(push_constant) uniform Push { uint stateIndex; uint pad0; vec2 targetSize; } pc;
+// padX: widescreen padding in N64 pixels on each side; targetSize includes it.
+layout(push_constant) uniform Push { uint stateIndex; float padX; vec2 targetSize; } pc;
 
 layout(location = 0) in vec3 inPos;
 layout(location = 1) in uint inMatrix;
@@ -35,13 +36,13 @@ void main() {
     State s = states[pc.stateIndex];
     vec4 shade = inColor;
     if ((inFlags & 1u) != 0u) {
-        // Screen space: x, y in framebuffer pixels, z in 0..1.
-        gl_Position = vec4(inPos.x / pc.targetSize.x * 2.0 - 1.0, inPos.y / pc.targetSize.y * 2.0 - 1.0, inPos.z, 1.0);
+        // Screen space: x, y in framebuffer pixels, z in 0..1. The RDP never clips rectangles by depth: clamp.
+        gl_Position = vec4((inPos.x + pc.padX) / pc.targetSize.x * 2.0 - 1.0, inPos.y / pc.targetSize.y * 2.0 - 1.0, clamp(inPos.z, 0.0, 1.0), 1.0);
     } else {
         MatrixPair m = mats[inMatrix];
         vec4 clip = m.proj * (m.mv * vec4(inPos, 1.0));
         // N64 viewport: screen = vtrans + ndc * vscale (y inverted), written so the GPU still clips correctly.
-        float x = clip.x * m.vpScale.x + clip.w * m.vpTrans.x;
+        float x = clip.x * m.vpScale.x + clip.w * (m.vpTrans.x + pc.padX);
         float y = clip.w * m.vpTrans.y - clip.y * m.vpScale.y;
         float z = (clip.z * m.vpScale.z + clip.w * m.vpTrans.z) / 1023.0;
         // Orthographic projections (HUD, beating heart): the RSP clamps screen Z instead of clipping, so geometry

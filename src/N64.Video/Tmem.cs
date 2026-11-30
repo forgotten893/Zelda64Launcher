@@ -8,10 +8,6 @@ public struct Tile
     public int Format, Size, Line, TmemAddr, Palette;
     public int Cms, Cmt, MaskS, MaskT, ShiftS, ShiftT;
     public int Sl, Tl, Sh, Th; // 10.2 fixed point
-    /// <summary>When the last load into this tile read from a framebuffer: its address (0 = ordinary texture) and
-    /// the texel offset of the loaded image inside that framebuffer.</summary>
-    public uint FbAddress;
-    public int FbOriginX, FbOriginY, FbWidth;
 }
 
 /// <summary>

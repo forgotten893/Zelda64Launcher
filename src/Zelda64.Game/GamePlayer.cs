@@ -16,6 +16,8 @@ public sealed class PlayerOptions
     public long ExitAfterFields;
     public readonly List<string> Presses = [];
     public bool? Fullscreen;
+    /// <summary>Test switch: widescreen on (not saved) in a 16:9 window.</summary>
+    public bool Widescreen;
     public bool Benchmark;
     /// <summary>Thumbnail every N fields into contact sheets (0 = off; defaults to 4 when --capture-dir is given).</summary>
     public int SheetEvery = -1;
@@ -49,6 +51,7 @@ public sealed class PlayerOptions
                 case "--fullscreen": o.Fullscreen = true; break;
                 case "--windowed": o.Fullscreen = false; break;
                 case "--benchmark": o.Benchmark = true; break;
+                case "--widescreen": o.Widescreen = true; break;
                 case "--sheet-every": o.SheetEvery = int.Parse(Next()); break;
                 case "--load-state": o.LoadState = Next(); break;
                 case "--open-menu-at": o.OpenMenuAt = long.Parse(Next()); break;
@@ -113,7 +116,8 @@ public static class GamePlayer
         byte[]? save = File.Exists(savePath) ? File.ReadAllBytes(savePath) : null;
         Log.Info($"Save: {savePath}{(save != null ? "" : " (new)")}");
 
-        using var window = new GameWindow($"{game.ShortName}{(hackId != null ? $" - {hackId}" : "")}", 1280, 960,
+        if (opt.Widescreen) settings.Widescreen = true;
+        using var window = new GameWindow($"{game.ShortName}{(hackId != null ? $" - {hackId}" : "")}", opt.Widescreen ? 1706 : 1280, 960,
             opt.Fullscreen ?? settings.Fullscreen);
         using var vk = new VulkanContext(window, game.ShortName, settings.VSync);
         using var renderer = new N64Renderer(vk) { ResolutionScale = settings.ResolutionScale };
@@ -145,6 +149,9 @@ public static class GamePlayer
         // Frames replaced by a newer one before they were drawn still get drawn (offscreen), in order.
         var pendingFrames = new List<DrawFrame>();
         long lastDrawnTask = -1;
+        uint lastExtentHeight = 0;
+        string? dumpTargetAt = null;
+        uint[] dumpTargets = Environment.GetEnvironmentVariable("ZELDA64_DUMP_TARGET") is { } dt ? dt.Split(',').Select(x => Convert.ToUInt32(x, 16)).ToArray() : [];
         gfx.FrameRecorded += f =>
         {
             if (interp.Current is { } prev && prev.TaskNumber != lastDrawnTask && pendingFrames.Count < 8)
@@ -154,6 +161,16 @@ public static class GamePlayer
                 pendingFrames.Add(copy);
             }
             interp.Push(f, machine.Fields);
+            // Pause-screen capture: draw it now and put the pixels into RDRAM before the CPU processes them.
+            if (lastExtentHeight > 0 && renderer.FramebufferCaptures(f) is { Count: > 0 } captures)
+            {
+                foreach (var pf in pendingFrames) renderer.RenderOffscreen(pf, lastExtentHeight);
+                pendingFrames.Clear();
+                renderer.RenderOffscreen(f, lastExtentHeight);
+                lastDrawnTask = f.TaskNumber;
+                renderer.WriteBack(f, machine.Rdram, captures);
+                Log.Info($"Framebuffer capture into {string.Join(",", captures.Select(a => a.ToString("X6")))} written back (task {f.TaskNumber})");
+            }
         };
         // ZELDA64_DUMP_TASKS=first-last: write the draw list of those graphics tasks (debugging).
         if (Environment.GetEnvironmentVariable("ZELDA64_DUMP_TASKS") is { } dumpSpec && dumpSpec.Split('-') is [var d0, var d1])
@@ -242,7 +259,7 @@ public static class GamePlayer
             pacer.TargetHz = outputHz;
             interpolate = settings.Interpolation && settings.FrameRate != FrameRateMode.Original;
             mapper.GyroEnabled = settings.GyroAim;
-            Log.Info($"Video settings: V-Sync {(settings.VSync ? "on" : "off")}, {settings.FrameRate}, interpolation {(interpolate ? "on" : "off")}");
+            Log.Info($"Video settings: V-Sync {(settings.VSync ? "on" : "off")}, {settings.FrameRate}, interpolation {(interpolate ? "on" : "off")}, widescreen {(settings.Widescreen ? "on" : "off")}");
         }
 
         while (!window.CloseRequested)
@@ -317,14 +334,20 @@ public static class GamePlayer
             var vf = vk.BeginFrame();
             if (vf != null)
             {
+                // Widescreen follows the window shape (resizes, fullscreen); a narrow window stays 4:3.
+                lastExtentHeight = vf.Extent.Height;
+                renderer.WideAspect = settings.Widescreen ? (float)vf.Extent.Width / Math.Max(1, vf.Extent.Height) : 0;
+                gfx.WideClipX = renderer.PadFor(320) > 0 ? Math.Min(renderer.WideAspect, 32f / 9f) * 0.75f : 1;
                 foreach (var pf in pendingFrames) renderer.RenderOffscreen(pf, vf.Extent.Height);
                 pendingFrames.Clear();
                 var frame = interp.Current;
                 if (frame != null)
                 {
-                    lastDrawnTask = frame.TaskNumber;
                     var mats = interpolate ? interp.Matrices(machine.Fields, fieldPhase) : interp.CurrentMatrices;
-                    renderer.Render(vf, frame, mats, interpolate ? interp.States() : default);
+                    // The pause capture is drawn once (already done when it arrived); everything else every output frame.
+                    if (frame.TaskNumber != lastDrawnTask || !renderer.IsPauseCapture(frame))
+                        renderer.Render(vf, frame, mats, interpolate ? interp.States() : default);
+                    lastDrawnTask = frame.TaskNumber;
                     renderer.Present(vf, machine.ViOrigin, (int)machine.ViWidth, latest: frame);
                     framesRendered++;
                 }
@@ -345,8 +368,20 @@ public static class GamePlayer
                     vk.RequestCapture(capName + ".png");
                     if (interp.Current != null) File.WriteAllText(capName + ".txt", $"VI origin {machine.ViOrigin:X6} width {machine.ViWidth} fmt {machine.ViFormat}\n" +
                         $"bg sources [{string.Join(",", gfx.BgSources.Select(a => a.ToString("X6")))}] framebuffers [{string.Join(",", gfx.KnownFramebuffers.Select(kv => $"{kv.Key:X6}:{kv.Value.Width}"))}]\n" + interp.Current.Dump());
+                    dumpTargetAt = capName;
                 }
                 vk.EndFrame(vf);
+                // ZELDA64_DUMP_TARGET=<hex address>: save that framebuffer's GPU image beside each capture (debugging).
+                if (dumpTargetAt != null)
+                foreach (uint dumpTarget in dumpTargets)
+                if (renderer.ReadTarget(dumpTarget) is var (tw, th, tpx))
+                {
+                    using var bmp = new SkiaSharp.SKBitmap(tw, th, SkiaSharp.SKColorType.Rgba8888, SkiaSharp.SKAlphaType.Opaque);
+                    System.Runtime.InteropServices.Marshal.Copy((int[])(object)tpx, 0, bmp.GetPixels(), tpx.Length);
+                    using var png = bmp.Encode(SkiaSharp.SKEncodedImageFormat.Png, 90);
+                    File.WriteAllBytes($"{dumpTargetAt}-target{dumpTarget:X6}.png", png.ToArray());
+                }
+                dumpTargetAt = null;
                 // Once per game frame, after it was drawn exactly (not an in-between frame): framebuffers back to RDRAM.
                 if (writeBack && interp.Current is { } done && done.TaskNumber != lastWriteBack && (!interpolate || !interp.LastWasInBetween))
                 {

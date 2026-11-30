@@ -14,7 +14,7 @@ struct State {
 layout(std430, set = 0, binding = 1) readonly buffer States { State states[]; };
 layout(set = 1, binding = 0) uniform sampler2D tex0;
 layout(set = 1, binding = 1) uniform sampler2D tex1;
-layout(push_constant) uniform Push { uint stateIndex; uint pad0; vec2 targetSize; } pc;
+layout(push_constant) uniform Push { uint stateIndex; float padX; vec2 targetSize; } pc;
 
 layout(location = 0) in vec4 inShade;
 layout(location = 1) in vec2 inSt;

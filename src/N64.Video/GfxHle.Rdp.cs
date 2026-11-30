@@ -27,19 +27,25 @@ public sealed partial class GfxHle
     public readonly List<uint> BgSources = [];
     public IReadOnlyDictionary<uint, (int Width, int Size)> KnownFramebuffers => _framebuffers;
 
-    private void MarkLoad(ref Tile tile)
+    /// <summary>What the last load into each TMEM address read: its RDRAM source, and when that lies in a
+    /// framebuffer, which one and the framebuffer texel that TMEM column 0 / row 0 holds. Keyed by TMEM address
+    /// because games load through one tile (G_TX_LOADTILE) and draw with another that shares the address.</summary>
+    private readonly Dictionary<int, (uint Source, uint Fb, int FbWidth, int X, int Y)> _tmemLoads = [];
+
+    private void MarkLoad(in Tile tile, int loadS, int loadT)
     {
-        tile.FbAddress = 0;
+        uint fb = 0; int fbw = 0, x = 0, y = 0;
         foreach (var (addr, (w, siz)) in _framebuffers)
         {
             int bpp = siz == 3 ? 4 : 2;
             uint end = addr + (uint)(w * 240 * bpp);
             if (_timgAddr < addr || _timgAddr >= end) continue;
             int idx = (int)(_timgAddr - addr) / bpp;
-            tile.FbAddress = addr; tile.FbWidth = w;
-            tile.FbOriginX = idx % w; tile.FbOriginY = idx / w;
-            return;
+            fb = addr; fbw = w;
+            x = idx % w + loadS; y = idx / w + loadT;
+            break;
         }
+        _tmemLoads[tile.TmemAddr] = (_timgAddr, fb, fbw, x, y);
     }
 
     public int CycleType => (int)((_state.OtherModeH >> 20) & 3);
@@ -87,7 +93,7 @@ public sealed partial class GfxHle
                 _state.Scissor = new Vector4(((w0 >> 12) & 0xFFF) / 4f, (w0 & 0xFFF) / 4f, ((w1 >> 12) & 0xFFF) / 4f, (w1 & 0xFFF) / 4f);
                 if (_target >= 0) GrowTarget(_target, (int)_state.Scissor.W);
                 break;
-            case 0xEE: _state.PrimDepth = (w1 >> 16) / 32767f; break; // G_SETPRIMDEPTH
+            case 0xEE: _state.PrimDepth = ((w1 >> 16) & 0x7FFF) / 32767f; break; // G_SETPRIMDEPTH: 15-bit z (0xFFFF = max)
             case 0xEF: _state.OtherModeH = w0 & 0x00FFFFFF; _state.OtherModeL = w1; break; // G_RDPSETOTHERMODE
             case 0xF0: // G_LOADTLUT
             {
@@ -110,7 +116,7 @@ public sealed partial class GfxHle
                 int sh = (int)((w1 >> 12) & 0xFFF), dxt = (int)(w1 & 0xFFF);
                 Tmem.LoadBlock(_ram, _timgAddr, _timgWidth, _timgSize, _tiles[t], sl, tl, sh, dxt);
                 ref var tile = ref _tiles[t];
-                MarkLoad(ref tile);
+                MarkLoad(tile, sl, tl);
                 tile.Sl = sl << 2; tile.Tl = tl << 2; tile.Sh = sh << 2; tile.Th = tl << 2;
                 break;
             }
@@ -121,7 +127,7 @@ public sealed partial class GfxHle
                 int sh = (int)((w1 >> 12) & 0xFFF), th = (int)(w1 & 0xFFF);
                 Tmem.LoadTile(_ram, _timgAddr, _timgWidth, _timgSize, _tiles[t], sl >> 2, tl >> 2, sh >> 2, th >> 2);
                 ref var tile = ref _tiles[t];
-                MarkLoad(ref tile);
+                MarkLoad(tile, sl >> 2, tl >> 2);
                 tile.Sl = sl; tile.Tl = tl; tile.Sh = sh; tile.Th = th;
                 break;
             }
@@ -232,16 +238,17 @@ public sealed partial class GfxHle
     private TextureBinding Bind(int tileIndex)
     {
         ref var tile = ref _tiles[tileIndex];
-        if (tile.FbAddress != 0)
+        _tmemLoads.TryGetValue(tile.TmemAddr, out var load);
+        if (load.Fb != 0)
         {
-            // Texture read from a framebuffer: the renderer samples a snapshot of that GPU target. Texture
-            // coordinates are absolute in the loaded image, so the origin offset maps them into the framebuffer.
+            // Texture read from a framebuffer: the renderer samples a snapshot of that GPU target. The tile's
+            // origin maps to the framebuffer texel the load put at TMEM column/row 0.
             return new TextureBinding
             {
-                TextureId = -1, FramebufferAddress = tile.FbAddress, FramebufferWidth = tile.FbWidth,
-                Width = tile.FbWidth, Height = 240, Sl = -tile.FbOriginX, Tl = -tile.FbOriginY,
+                TextureId = -1, FramebufferAddress = load.Fb, FramebufferWidth = load.FbWidth,
+                Width = load.FbWidth, Height = 240, Sl = tile.Sl / 4f - load.X, Tl = tile.Tl / 4f - load.Y,
                 ClampS = 1, ClampT = 1, ShiftScaleS = ShiftScale(tile.ShiftS), ShiftScaleT = ShiftScale(tile.ShiftT),
-                ClampMaxS = tile.FbWidth - 1, ClampMaxT = 239,
+                ClampMaxS = load.FbWidth - 1, ClampMaxT = 239,
             };
         }
         int sizeW = ((tile.Sh - tile.Sl) >> 2) + 1, sizeH = ((tile.Th - tile.Tl) >> 2) + 1;
@@ -257,7 +264,7 @@ public sealed partial class GfxHle
             if (!_textureCache.TryGetValue(hash, out var tex))
             {
                 var d = Tmem.Decode(tile, w, h, tlut);
-                tex = new DecodedTexture { Hash = hash, Width = d.Width, Height = d.Height, Rgba = d.Rgba };
+                tex = new DecodedTexture { Hash = hash, Width = d.Width, Height = d.Height, Rgba = d.Rgba, Source = load.Source };
                 _textureCache[hash] = tex;
             }
             Frame.Textures.Add(tex);

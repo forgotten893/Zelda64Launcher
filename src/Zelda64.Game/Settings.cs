@@ -31,6 +31,8 @@ public sealed class Settings
     [JsonConverter(typeof(JsonStringEnumConverter))]
     public FrameRateMode FrameRate { get; set; } = FrameRateMode.Fps60;
     public bool Interpolation { get; set; } = true;
+    /// <summary>Extend the 3D view to the window's aspect ratio (HUD stays 4:3 in the centre).</summary>
+    public bool Widescreen { get; set; }
     public int ResolutionScale { get; set; }
     public bool Fullscreen { get; set; }
     public bool Rumble { get; set; } = true;

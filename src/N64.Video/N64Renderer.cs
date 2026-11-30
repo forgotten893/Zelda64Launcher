@@ -35,6 +35,9 @@ public sealed unsafe class N64Renderer : IDisposable
     {
         public uint Address;
         public int Width, Height, Scale;
+        /// <summary>Widescreen: extra N64 pixels on each side of the 4:3 image (0 = off).</summary>
+        public int Pad;
+        public int FullWidth => Width + 2 * Pad;
         public VkImage Color, Depth;
         public DeviceMemory ColorMem, DepthMem;
         public ImageView ColorView, DepthView;
@@ -173,17 +176,30 @@ public sealed unsafe class N64Renderer : IDisposable
         return new GpuTexture { Image = img, Memory = mem, View = _ctx.CreateImageView(img, Format.R8G8B8A8Unorm, ImageAspectFlags.ColorBit) };
     }
 
+    /// <summary>Widescreen output aspect (e.g. 16/9); 4:3 or less = off. Screen-sized targets get side padding the
+    /// 3D scene extends into; 2D stays in the centre 4:3 area.</summary>
+    public float WideAspect { get; set; }
+
+    /// <summary>Side padding (N64 pixels per side) for a colour image of this width.</summary>
+    public int PadFor(int width)
+    {
+        float a = Math.Min(WideAspect, 32f / 9f);
+        if (a <= 4f / 3f + 0.01f || width < 280) return 0;
+        return (int)MathF.Round(width * (a * 0.75f - 1f) / 2f);
+    }
+
     private Target GetTarget(in TargetInfo info)
     {
         int scale = ActiveScale;
-        if (_targets.TryGetValue((info.Address, info.Width), out var t) && t.Height >= info.Height && t.Scale == scale)
+        int pad = PadFor(info.Width);
+        if (_targets.TryGetValue((info.Address, info.Width), out var t) && t.Height >= info.Height && t.Scale == scale && t.Pad == pad)
         {
             t.DepthAddress = info.DepthAddress;
             return t;
         }
         if (t != null) DestroyTarget(t);
-        t = new Target { Address = info.Address, Width = info.Width, Height = Math.Max(info.Height, t?.Height ?? 0), Scale = scale, DepthAddress = info.DepthAddress };
-        uint w = (uint)(t.Width * scale), h = (uint)(t.Height * scale);
+        t = new Target { Address = info.Address, Width = info.Width, Height = Math.Max(info.Height, t?.Height ?? 0), Scale = scale, Pad = pad, DepthAddress = info.DepthAddress };
+        uint w = (uint)(t.FullWidth * scale), h = (uint)(t.Height * scale);
         (t.Color, t.ColorMem) = _ctx.CreateImage(w, h, ColorFormat,
             ImageUsageFlags.ColorAttachmentBit | ImageUsageFlags.TransferSrcBit | ImageUsageFlags.TransferDstBit | ImageUsageFlags.SampledBit);
         t.ColorView = _ctx.CreateImageView(t.Color, ColorFormat, ImageAspectFlags.ColorBit);
@@ -200,6 +216,7 @@ public sealed unsafe class N64Renderer : IDisposable
         _vk.DestroyImageView(_device, t.DepthView, null); _vk.DestroyImage(_device, t.Depth, null); _vk.FreeMemory(_device, t.DepthMem, null);
         if (t.Snap.Handle != 0) { _vk.DestroyImageView(_device, t.SnapView, null); _vk.DestroyImage(_device, t.Snap, null); _vk.FreeMemory(_device, t.SnapMem, null); }
         _targets.Remove((t.Address, t.Width));
+        if (ReferenceEquals(_lastPresented, t)) _lastPresented = null;
     }
 
     // ================================================================== pipelines
@@ -380,7 +397,10 @@ public sealed unsafe class N64Renderer : IDisposable
             var (flags, blend) = BlendFor(st);
             blends[i] = blend;
             gs[i] = ToGpu(st, flags, 0, scale);
+            if (st.Tex0.FramebufferAddress != 0) { int p = PadFor(st.Tex0.FramebufferWidth); gs[i].T0a.X -= p; gs[i].T0b.Z += 2 * p; }
+            if (st.Tex1.FramebufferAddress != 0) { int p = PadFor(st.Tex1.FramebufferWidth); gs[i].T1a.X -= p; gs[i].T1b.Z += 2 * p; }
         }
+        ExtendFullWidthRects(frame, new Span<GpuVertex>(slot.VerticesPtr, verts.Length), stateOverride);
         foreach (var call in frame.Calls)
             if (call.Kind == DrawKind.FillRect) { gs[call.StateIndex].BlendFlags |= BfFill; gs[call.StateIndex].Fill = frame.Vertices.Count > call.FirstVertex ? frame.Vertices[call.FirstVertex].Color : gs[call.StateIndex].Fill; }
 
@@ -404,8 +424,9 @@ public sealed unsafe class N64Renderer : IDisposable
         var set1Cache = new Dictionary<(ulong, ulong), DescriptorSet>();
         foreach (var t in _targets.Values) t.SnapValid = false;
         var pushData = stackalloc float[4];
-        foreach (var call in frame.Calls)
+        for (int callIndex = 0; callIndex < frame.Calls.Count; callIndex++)
         {
+            var call = frame.Calls[callIndex];
             var info = frame.Targets[call.Target];
             if (call.Kind == DrawKind.ClearDepth)
             {
@@ -451,8 +472,12 @@ public sealed unsafe class N64Renderer : IDisposable
             int sc = target.Scale;
             var scis = state.Scissor;
             if (scis.Z <= scis.X || scis.W <= scis.Y) scis = new Vector4(0, 0, target.Width, target.Height);
-            int sx = Math.Clamp((int)(scis.X * sc), 0, target.Width * sc), sy = Math.Clamp((int)(scis.Y * sc), 0, target.Height * sc);
-            int ex = Math.Clamp((int)MathF.Ceiling(scis.Z * sc), sx, target.Width * sc), ey = Math.Clamp((int)MathF.Ceiling(scis.W * sc), sy, target.Height * sc);
+            // Widescreen: a scissor spanning the whole 4:3 width opens up to the padded width.
+            if (target.Pad > 0 && scis.X <= 0 && scis.Z >= target.Width) { scis.X = -target.Pad; scis.Z = target.Width + target.Pad; }
+            scis.X += target.Pad; scis.Z += target.Pad;
+            int fw = target.FullWidth * sc;
+            int sx = Math.Clamp((int)(scis.X * sc), 0, fw), sy = Math.Clamp((int)(scis.Y * sc), 0, target.Height * sc);
+            int ex = Math.Clamp((int)MathF.Ceiling(scis.Z * sc), sx, fw), ey = Math.Clamp((int)MathF.Ceiling(scis.W * sc), sy, target.Height * sc);
             var rect = new Rect2D(new Offset2D(sx, sy), new Extent2D((uint)(ex - sx), (uint)(ey - sy)));
             _vk.CmdSetScissor(cmd, 0, 1, in rect);
             var v0 = ViewFor(frame, state.Tex0); var v1 = ViewFor(frame, state.Tex1);
@@ -460,18 +485,82 @@ public sealed unsafe class N64Renderer : IDisposable
             if (!set1Cache.TryGetValue(key, out var set1)) set1Cache[key] = set1 = TextureSet(slot, v0, v1);
             _vk.CmdBindDescriptorSets(cmd, PipelineBindPoint.Graphics, _layout, 1, 1, &set1, 0, null);
             ((uint*)pushData)[0] = (uint)call.StateIndex;
-            ((uint*)pushData)[1] = 0;
-            pushData[2] = target.Width; pushData[3] = target.Height;
+            pushData[1] = target.Pad;
+            pushData[2] = target.FullWidth; pushData[3] = target.Height;
             _vk.CmdPushConstants(cmd, _layout, ShaderStageFlags.VertexBit | ShaderStageFlags.FragmentBit, 0, 16, pushData);
             _vk.CmdDraw(cmd, (uint)call.VertexCount, 1, (uint)call.FirstVertex, 0);
+            if (target.Pad > 0 && _blankSidesAfter.Contains(callIndex))
+            {
+                var black = new ClearAttachment { AspectMask = ImageAspectFlags.ColorBit, ColorAttachment = 0, ClearValue = new ClearValue(new ClearColorValue(0, 0, 0, 1)) };
+                uint ph = (uint)(target.Height * sc), pw = (uint)(target.Pad * sc);
+                var sides = stackalloc ClearRect[2];
+                sides[0] = new ClearRect(new Rect2D(new Offset2D(0, 0), new Extent2D(pw, ph)), 0, 1);
+                sides[1] = new ClearRect(new Rect2D(new Offset2D((target.Pad + target.Width) * sc, 0), new Extent2D(pw, ph)), 0, 1);
+                _vk.CmdClearAttachments(cmd, 1, &black, 2, sides);
+            }
         }
         if (current != null) _vk.CmdEndRendering(cmd);
+    }
+
+    /// <summary>Widescreen: screen-space rectangles covering the whole 4:3 width (clears, fades, framebuffer copies)
+    /// are stretched over the side padding, texture coordinates extrapolated. Rectangles showing an ordinary image
+    /// (pre-rendered backgrounds, title art) stay 4:3: there is no picture beyond their edges.</summary>
+    private void ExtendFullWidthRects(DrawFrame frame, Span<GpuVertex> gv, ReadOnlySpan<DrawState> stateOverride)
+    {
+        _blankSidesAfter.Clear();
+        if (WideAspect <= 4f / 3f + 0.01f) return;
+        for (int ci = 0; ci < frame.Calls.Count; ci++)
+        {
+            var call = frame.Calls[ci];
+            if (call.Kind == DrawKind.ClearDepth || call.VertexCount < 3) continue;
+            var info = frame.Targets[call.Target];
+            int pad = PadFor(info.Width);
+            if (pad == 0) continue;
+            var span = gv.Slice(call.FirstVertex, call.VertexCount);
+            if ((span[0].Flags & 1) == 0) continue;
+            var st = stateOverride.IsEmpty ? frame.States[call.StateIndex] : stateOverride[call.StateIndex];
+            bool copyMode = ((st.OtherModeH >> 20) & 3) == 2; // copy mode always outputs the texture
+            bool textured = (st.Tex0.TextureId >= 0 && st.Tex0.FramebufferAddress == 0 && (copyMode || CombinerUses(st, 1)))
+                         || (st.Tex1.TextureId >= 0 && st.Tex1.FramebufferAddress == 0 && CombinerUses(st, 2));
+            float minX = float.MaxValue, maxX = float.MinValue, sAtMin = 0, sAtMax = 0;
+            foreach (ref readonly var v in span)
+            {
+                if (v.Position.X < minX) { minX = v.Position.X; sAtMin = v.St.X; }
+                if (v.Position.X > maxX) { maxX = v.Position.X; sAtMax = v.St.X; }
+            }
+            if (minX > 0.5f || maxX < info.Width - 0.5f || maxX - minX < 1) continue;
+            // A full-screen picture (pre-rendered room): it stays 4:3, and the sides are blanked after it so
+            // geometry the game drew before it (normally hidden behind the picture) doesn't show there.
+            if (textured) { _blankSidesAfter.Add(ci); continue; }
+            float dsdx = (sAtMax - sAtMin) / (maxX - minX);
+            foreach (ref var v in span)
+            {
+                if (v.Position.X <= minX + 0.01f) { v.Position.X -= pad; v.St.X -= pad * dsdx; }
+                else if (v.Position.X >= maxX - 0.01f) { v.Position.X += pad; v.St.X += pad * dsdx; }
+            }
+        }
+    }
+
+    private readonly HashSet<int> _blankSidesAfter = [];
+
+    /// <summary>Whether the colour combiner reads TEXEL0 (1) or TEXEL1 (2) in the cycles in use.</summary>
+    private static bool CombinerUses(in DrawState s, int texel)
+    {
+        uint hi = (uint)(s.Combine >> 32), lo = (uint)s.Combine;
+        bool C(uint a, uint b, uint c, uint d) => a == texel || b == texel || c == texel || c == texel + 7 || d == texel;
+        bool A(uint a, uint b, uint c, uint d) => a == texel || b == texel || c == texel || d == texel;
+        bool used = C((hi >> 20) & 0xF, (lo >> 28) & 0xF, (hi >> 15) & 0x1F, (lo >> 15) & 7)
+                 || A((hi >> 12) & 7, (lo >> 12) & 7, (hi >> 9) & 7, (lo >> 9) & 7);
+        if (((s.OtherModeH >> 20) & 3) == 1)
+            used |= C((hi >> 5) & 0xF, (lo >> 24) & 0xF, hi & 0x1F, (lo >> 6) & 7)
+                 || A((lo >> 21) & 7, (lo >> 3) & 7, (lo >> 18) & 7, lo & 7);
+        return used;
     }
 
     private void ClearDepthInPass(CommandBuffer cmd, Target t)
     {
         var att = new ClearAttachment { AspectMask = ImageAspectFlags.DepthBit, ClearValue = new ClearValue(depthStencil: new ClearDepthStencilValue(1, 0)) };
-        var rect = new ClearRect(new Rect2D(new Offset2D(0, 0), new Extent2D((uint)(t.Width * t.Scale), (uint)(t.Height * t.Scale))), 0, 1);
+        var rect = new ClearRect(new Rect2D(new Offset2D(0, 0), new Extent2D((uint)(t.FullWidth * t.Scale), (uint)(t.Height * t.Scale))), 0, 1);
         _vk.CmdClearAttachments(cmd, 1, &att, 1, &rect);
     }
 
@@ -501,7 +590,7 @@ public sealed unsafe class N64Renderer : IDisposable
         };
         t.Fresh = false;
         t.PendingDepthClear = false;
-        var extent = new Extent2D((uint)(t.Width * t.Scale), (uint)(t.Height * t.Scale));
+        var extent = new Extent2D((uint)(t.FullWidth * t.Scale), (uint)(t.Height * t.Scale));
         var ri = new RenderingInfo
         {
             SType = StructureType.RenderingInfo, RenderArea = new Rect2D(new Offset2D(0, 0), extent), LayerCount = 1,
@@ -546,7 +635,7 @@ public sealed unsafe class N64Renderer : IDisposable
     /// <summary>Copies a target's colour image into its snapshot (outside a render pass).</summary>
     private void Snapshot(CommandBuffer cmd, Target t)
     {
-        uint w = (uint)(t.Width * t.Scale), h = (uint)(t.Height * t.Scale);
+        uint w = (uint)(t.FullWidth * t.Scale), h = (uint)(t.Height * t.Scale);
         if (t.Snap.Handle == 0)
         {
             (t.Snap, t.SnapMem) = _ctx.CreateImage(w, h, ColorFormat, ImageUsageFlags.SampledBit | ImageUsageFlags.TransferDstBit);
@@ -628,41 +717,17 @@ public sealed unsafe class N64Renderer : IDisposable
     /// <summary>Copies every colour image the frame drew into back to RDRAM at native size (RGBA5551 or 8888), so
     /// game code that reads its framebuffers (pause-screen backgrounds, CPU effects, framebuffer textures in the
     /// next frame) sees real pixels. Runs after the frame was submitted; waits for the GPU.</summary>
-    public void WriteBack(DrawFrame frame, byte[] rdram)
+    public void WriteBack(DrawFrame frame, byte[] rdram, IReadOnlyCollection<uint>? only = null)
     {
         foreach (var info in frame.Targets)
         {
+            if (only != null && !only.Contains(info.Address)) continue;
             if (!_targets.TryGetValue((info.Address, info.Width), out var t) || t.Fresh) continue;
             if (info.Address == info.DepthAddress && info.Address != 0) continue;
             int w = t.Width, h = Math.Min(t.Height, 240);
             int bpp = info.Size == 3 ? 4 : 2;
             if (info.Address + (ulong)(w * h * bpp) > (ulong)rdram.Length || w <= 0 || h <= 0) continue;
-            EnsureWriteBackResources(w, h);
-            var src = t;
-            _ctx.ImmediateSubmit(cmd =>
-            {
-                _ctx.CmdImageBarrier(cmd, src.Color, src.ColorLayout, ImageLayout.TransferSrcOptimal);
-                src.ColorLayout = ImageLayout.TransferSrcOptimal;
-                _ctx.CmdImageBarrier(cmd, _wbImage, ImageLayout.Undefined, ImageLayout.TransferDstOptimal);
-                var blit = new ImageBlit
-                {
-                    SrcSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
-                    DstSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
-                };
-                blit.SrcOffsets[0] = new Offset3D(0, 0, 0);
-                blit.SrcOffsets[1] = new Offset3D(w * src.Scale, h * src.Scale, 1);
-                blit.DstOffsets[0] = new Offset3D(0, 0, 0);
-                blit.DstOffsets[1] = new Offset3D(w, h, 1);
-                _vk.CmdBlitImage(cmd, src.Color, ImageLayout.TransferSrcOptimal, _wbImage, ImageLayout.TransferDstOptimal, 1, &blit, Filter.Linear);
-                _ctx.CmdImageBarrier(cmd, _wbImage, ImageLayout.TransferDstOptimal, ImageLayout.TransferSrcOptimal);
-                var copy = new BufferImageCopy
-                {
-                    ImageSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
-                    ImageExtent = new Extent3D((uint)w, (uint)h, 1),
-                };
-                _vk.CmdCopyImageToBuffer(cmd, _wbImage, ImageLayout.TransferSrcOptimal, _wbBuffer, 1, &copy);
-            });
-            var px = new ReadOnlySpan<uint>(_wbPtr, w * h);
+            var px = ReadPixels(t, w, h);
             uint a = info.Address;
             for (int i = 0; i < w * h; i++)
             {
@@ -681,6 +746,88 @@ public sealed unsafe class N64Renderer : IDisposable
                 }
             }
         }
+    }
+
+    /// <summary>Debugging: the current contents of the GPU target for an N64 colour image, at native size
+    /// (RGBA8 little-endian per pixel), or null when there is none.</summary>
+    public (int Width, int Height, uint[] Pixels)? ReadTarget(uint address)
+    {
+        var t = FindByAddress(address);
+        if (t == null) return null;
+        int w = t.Width, h = Math.Min(t.Height, 240);
+        return (w, h, ReadPixels(t, w, h).ToArray());
+    }
+
+    /// <summary>Scales a target's 4:3 area down to native size and reads it back (waits for the GPU).</summary>
+    private ReadOnlySpan<uint> ReadPixels(Target src, int w, int h)
+    {
+            EnsureWriteBackResources(w, h);
+            _ctx.ImmediateSubmit(cmd =>
+            {
+                _ctx.CmdImageBarrier(cmd, src.Color, src.ColorLayout, ImageLayout.TransferSrcOptimal);
+                src.ColorLayout = ImageLayout.TransferSrcOptimal;
+                _ctx.CmdImageBarrier(cmd, _wbImage, ImageLayout.Undefined, ImageLayout.TransferDstOptimal);
+                var blit = new ImageBlit
+                {
+                    SrcSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
+                    DstSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
+                };
+                blit.SrcOffsets[0] = new Offset3D(src.Pad * src.Scale, 0, 0);
+                blit.SrcOffsets[1] = new Offset3D((src.Pad + w) * src.Scale, h * src.Scale, 1);
+                blit.DstOffsets[0] = new Offset3D(0, 0, 0);
+                blit.DstOffsets[1] = new Offset3D(w, h, 1);
+                _vk.CmdBlitImage(cmd, src.Color, ImageLayout.TransferSrcOptimal, _wbImage, ImageLayout.TransferDstOptimal, 1, &blit, Filter.Linear);
+                _ctx.CmdImageBarrier(cmd, _wbImage, ImageLayout.TransferDstOptimal, ImageLayout.TransferSrcOptimal);
+                var copy = new BufferImageCopy
+                {
+                    ImageSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
+                    ImageExtent = new Extent3D((uint)w, (uint)h, 1),
+                };
+                _vk.CmdCopyImageToBuffer(cmd, _wbImage, ImageLayout.TransferSrcOptimal, _wbBuffer, 1, &copy);
+            });
+            return new ReadOnlySpan<uint>(_wbPtr, w * h);
+    }
+
+    /// <summary>Whether the frame samples a framebuffer it also draws into (a copy-and-filter pass). Such a frame
+    /// must be drawn exactly once: drawing it again feeds its own output back in (repeated blurring turns the
+    /// image into a flat colour while the game is busy and sends no new frames).</summary>
+    public static bool ReadsOwnTargets(DrawFrame frame)
+    {
+        HashSet<uint>? read = null;
+        foreach (var st in frame.States)
+        {
+            if (st.Tex0.FramebufferAddress != 0) (read ??= []).Add(st.Tex0.FramebufferAddress);
+            if (st.Tex1.FramebufferAddress != 0) (read ??= []).Add(st.Tex1.FramebufferAddress);
+        }
+        if (read == null) return false;
+        foreach (var call in frame.Calls)
+            if (call.Kind != DrawKind.ClearDepth && call.VertexCount > 0 && read.Contains(frame.Targets[call.Target].Address)) return true;
+        return false;
+    }
+
+    /// <summary>The pause-screen capture of MM and OoT: the frame copies its framebuffer into z-buffer memory and
+    /// filters its own framebuffer (coverage). The game doesn't show it; drawing it once is enough.</summary>
+    public bool IsPauseCapture(DrawFrame frame) => ReadsOwnTargets(frame) && FramebufferCaptures(frame).Count > 0;
+
+    /// <summary>Targets this frame copied a framebuffer into that live in another image's z-buffer memory: the
+    /// pause-screen capture of MM and OoT. The game processes that copy on the CPU afterwards (filtering, then
+    /// drawing it in strips), so it has to reach RDRAM.</summary>
+    public List<uint> FramebufferCaptures(DrawFrame frame)
+    {
+        var list = new List<uint>();
+        foreach (var call in frame.Calls)
+        {
+            if (call.Kind == DrawKind.ClearDepth) continue;
+            var st = frame.States[call.StateIndex];
+            if (st.Tex0.FramebufferAddress == 0 && st.Tex1.FramebufferAddress == 0) continue;
+            uint addr = frame.Targets[call.Target].Address;
+            if (list.Contains(addr)) continue;
+            bool isDepth = false;
+            foreach (var t in frame.Targets) if (t.DepthAddress == addr && t.Address != addr) isDepth = true;
+            foreach (var t in _targets.Values) if (t.DepthAddress == addr && t.Address != addr) isDepth = true;
+            if (isDepth) list.Add(addr);
+        }
+        return list;
     }
 
     private void EnsureWriteBackResources(int w, int h)
@@ -719,6 +866,8 @@ public sealed unsafe class N64Renderer : IDisposable
 
     /// <summary>Blits the target holding <paramref name="viOrigin"/> to the swapchain image, letterboxed to 4:3
     /// (or <paramref name="aspect"/>). Returns false when there is nothing to show yet.</summary>
+    private Target? _lastPresented;
+
     public bool Present(VulkanFrame vf, uint viOrigin, int width, float aspect = 4f / 3f, DrawFrame? latest = null)
     {
         // Prefer the framebuffer the newest frame drew into (the game shows it at the next VI swap anyway);
@@ -733,13 +882,18 @@ public sealed unsafe class N64Renderer : IDisposable
                 if (perTarget[i] > bestVerts && latest.Targets[i].Width == width) { bestVerts = perTarget[i]; best = i; }
             if (best >= 0) _targets.TryGetValue((latest.Targets[best].Address, latest.Targets[best].Width), out t);
         }
+        // A frame that filters its own framebuffer (pause-screen capture) is one the game doesn't swap to the
+        // screen: keep showing the previous image while the CPU processes the capture.
+        if (latest != null && _lastPresented != null && IsPauseCapture(latest)) t = _lastPresented;
         t ??= FindTarget(viOrigin, width);
+        _lastPresented = t;
         if (t == null) return false;
         var cmd = vf.CommandBuffer;
         _ctx.CmdImageBarrier(cmd, t.Color, t.ColorLayout, ImageLayout.TransferSrcOptimal);
         t.ColorLayout = ImageLayout.TransferSrcOptimal;
         _ctx.Transition(vf, ImageLayout.TransferDstOptimal);
         float ew = vf.Extent.Width, eh = vf.Extent.Height;
+        aspect *= (float)t.FullWidth / t.Width;
         float w = Math.Min(ew, eh * aspect), h = w / aspect;
         int x0 = (int)((ew - w) / 2), y0 = (int)((eh - h) / 2);
         var blit = new ImageBlit
@@ -748,7 +902,7 @@ public sealed unsafe class N64Renderer : IDisposable
             DstSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
         };
         blit.SrcOffsets[0] = new Offset3D(0, 0, 0);
-        blit.SrcOffsets[1] = new Offset3D(t.Width * t.Scale, Math.Min(t.Height, 240) * t.Scale, 1);
+        blit.SrcOffsets[1] = new Offset3D(t.FullWidth * t.Scale, Math.Min(t.Height, 240) * t.Scale, 1);
         blit.DstOffsets[0] = new Offset3D(x0, y0, 0);
         blit.DstOffsets[1] = new Offset3D(x0 + (int)w, y0 + (int)h, 1);
         _vk.CmdBlitImage(cmd, t.Color, ImageLayout.TransferSrcOptimal, vf.Image, ImageLayout.TransferDstOptimal, 1, &blit, Filter.Linear);

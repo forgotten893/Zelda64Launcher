@@ -57,7 +57,8 @@ F12 screenshot.
 The players accept `--capture`, `--capture-every`, `--sheet-every`, `--press field:Buttons[:fields][:x,y]`,
 `--benchmark`, `--load-state`, `--save-state-at`, `--state-on-control` and `--exit-after` so behaviour can be checked
 from logs and captured frames; the launcher accepts `--install-hack <oot|mm> <file.bps>...` and a UI `--script`.
-Logs are in `%LOCALAPPDATA%\Zelda64Launcher\logs`. Debug switches: `ZELDA64_DUMP_TASKS=first-last` writes the draw
+Logs are in `%LOCALAPPDATA%\Zelda64Launcher\logs`. `--widescreen` turns widescreen on for that run (not saved) in a 16:9 window. Debug switches:
+`ZELDA64_DUMP_TARGET=addr[,addr]` saves those framebuffers' GPU images beside each capture; `ZELDA64_DUMP_TASKS=first-last` writes the draw
 lists of those graphics tasks next to the captures; `ZELDA64_FB_WRITEBACK=1` copies rendered framebuffers back into
 emulated RAM each game frame (experimental, costs a GPU sync).
 

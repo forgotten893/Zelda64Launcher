@@ -112,6 +112,8 @@ public sealed class DecodedTexture
     public required ulong Hash;
     public required int Width, Height;
     public required byte[] Rgba;
+    /// <summary>RDRAM address the texture was loaded from (diagnostics).</summary>
+    public uint Source { get; init; }
 }
 
 /// <summary>Everything one graphics task drew: the renderer turns it into pixels, possibly several times with
@@ -146,7 +148,7 @@ public sealed class DrawFrame
         {
             if (n++ >= maxCalls) { sb.AppendLine("  ..."); break; }
             var s = States[c.StateIndex];
-            sb.Append($"  {c.Kind} t{c.Target} v{c.FirstVertex}+{c.VertexCount} cyc {(s.OtherModeH >> 20) & 3} comb {s.Combine:X14} L {s.OtherModeL:X8} H {s.OtherModeH:X8} z {(c.DepthTest ? "T" : "-")}{(c.DepthWrite ? "W" : "-")} tex {s.Tex0.TextureId}/{s.Tex1.TextureId}{(s.Tex0.FramebufferAddress != 0 ? $" fb {s.Tex0.FramebufferAddress:X6}" : "")} prim {s.PrimColor} sc {s.Scissor}");
+            sb.Append($"  {c.Kind} t{c.Target} v{c.FirstVertex}+{c.VertexCount} cyc {(s.OtherModeH >> 20) & 3} comb {s.Combine:X14} L {s.OtherModeL:X8} H {s.OtherModeH:X8} z {(c.DepthTest ? "T" : "-")}{(c.DepthWrite ? "W" : "-")} tex {s.Tex0.TextureId}/{s.Tex1.TextureId}{(s.Tex0.TextureId >= 0 && s.Tex0.TextureId < Textures.Count ? $" @{Textures[s.Tex0.TextureId].Source:X6}" : "")}{(s.Tex0.FramebufferAddress != 0 ? $" fb {s.Tex0.FramebufferAddress:X6}" : "")}{(s.Tex1.FramebufferAddress != 0 ? $" fb1 {s.Tex1.FramebufferAddress:X6}" : "")} a0 ({s.Tex0.Sl},{s.Tex0.Tl}) a1 ({s.Tex1.Sl},{s.Tex1.Tl}) env {s.EnvColor} prim {s.PrimColor} sc {s.Scissor}");
             if (c.VertexCount > 0)
             {
                 var v = Vertices[c.FirstVertex];
