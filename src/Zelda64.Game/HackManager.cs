@@ -73,8 +73,8 @@ public static class HackManager
         info.Notes.AddRange(r.Notes);
         byte[] target = r.Target;
         var header = RomHeader.Read(target);
+        if (header == null || !r.TargetLooksLikeN64Rom) return Reject(info, "The patched file is not an N64 ROM.");
         info.InternalName = header.InternalName;
-        if (!r.TargetLooksLikeN64Rom) return Reject(info, "The patched file is not an N64 ROM.");
         if (!string.IsNullOrWhiteSpace(header.InternalName) && info.Name == Path.GetFileNameWithoutExtension(bpsPath))
             info.Notes.Add($"ROM title: {header.InternalName.Trim()}");
 

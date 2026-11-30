@@ -32,6 +32,10 @@ public struct MatrixPair
     public ulong ProjectionKey;
     /// <summary>Viewport scale and translation in framebuffer pixels (N64 vscale/vtrans / 4).</summary>
     public Vector4 VpScale, VpTrans;
+    /// <summary>The projection split into its parts when the game loaded them separately (projection LOAD then
+    /// MUL): Projection = View * Perspective. Interpolating the parts keeps camera motion rigid.</summary>
+    public Matrix4x4 Perspective, View;
+    public bool HasSplit;
     /// <summary>RDRAM address of the first vertex batch drawn with this pair (stable per model/limb across frames;
     /// the generic interpolation match key).</summary>
     public uint VertexAddress;

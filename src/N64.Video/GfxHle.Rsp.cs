@@ -25,6 +25,9 @@ public sealed partial class GfxHle
     private readonly Matrix4x4[] _mvStack = new Matrix4x4[32];
     private int _mvDepth;
     private Matrix4x4 _mv = Matrix4x4.Identity, _proj = Matrix4x4.Identity, _mvp = Matrix4x4.Identity;
+    private Matrix4x4 _persp = Matrix4x4.Identity, _view = Matrix4x4.Identity;
+    private bool _projSplit;
+    private int _projMuls;
     private bool _matricesDirty = true;
     private uint _currentPair;
     private ulong _mvKey, _projKey;
@@ -186,6 +189,9 @@ public sealed partial class GfxHle
         ulong key = MatrixKey?.Invoke(addr, proj) ?? 0;
         if (proj)
         {
+            if (load) { _persp = m; _view = Matrix4x4.Identity; _projSplit = true; _projMuls = 0; }
+            else if (_projSplit && _projMuls++ == 0) _view = m;   // first MUL after the load: the camera (look-at)
+            else _projSplit = false;                               // anything more complex: no split
             _proj = load ? m : m * _proj;
             _projKey = key != 0 ? key : addr;
         }
@@ -253,6 +259,7 @@ public sealed partial class GfxHle
             Frame.Matrices.Add(new MatrixPair
             {
                 ModelView = _mv, Projection = _proj, Key = _mvKey, ProjectionKey = _projKey,
+                Perspective = _persp, View = _view, HasSplit = _projSplit && _projMuls == 1,
                 VpScale = _vpScale, VpTrans = _vpTrans,
             });
             _currentPair = (uint)(Frame.Matrices.Count - 1);

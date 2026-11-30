@@ -95,8 +95,19 @@ public sealed class FrameInterpolator
     {
         if (!_hasPrev || _prev.Matrices.Count < 2 || _cur.Matrices.Count < 2) return true;
         // Compare the main camera (the most used projection) of both frames.
-        var a = MainProjection(_prev);
-        var b = MainProjection(_cur);
+        var pa = MainPair(_prev);
+        var pb = MainPair(_cur);
+        if (pa.HasSplit && pb.HasSplit && Matrix4x4.Invert(pa.View, out var ia) && Matrix4x4.Invert(pb.View, out var ib))
+        {
+            // Eye moved far, or the view turned sharply in one game frame: a cut, not motion.
+            float moved = Vector3.Distance(ia.Translation, ib.Translation);
+            var fa = Vector3.Normalize(new Vector3(ia.M31, ia.M32, ia.M33));
+            var fb = Vector3.Normalize(new Vector3(ib.M31, ib.M32, ib.M33));
+            float cos = Vector3.Dot(fa, fb);
+            return moved > 300 || cos < 0.82f; // ~35 degrees
+        }
+        var a = pa.Projection;
+        var b = pb.Projection;
         float diff = 0, norm = 0;
         for (int r = 0; r < 4; r++)
             for (int c = 0; c < 4; c++)
@@ -108,17 +119,17 @@ public sealed class FrameInterpolator
         return norm > 0 && diff / norm > 0.08f;
     }
 
-    private static Matrix4x4 MainProjection(DrawFrame f)
+    private static MatrixPair MainPair(DrawFrame f)
     {
         var counts = new Dictionary<Matrix4x4, int>();
-        Matrix4x4 best = Matrix4x4.Identity;
+        MatrixPair best = f.Matrices[0];
         int bestN = 0;
         for (int i = 1; i < f.Matrices.Count; i++)
         {
             var p = f.Matrices[i].Projection;
             int c = counts.GetValueOrDefault(p) + 1;
             counts[p] = c;
-            if (c > bestN) { bestN = c; best = p; }
+            if (c > bestN) { bestN = c; best = f.Matrices[i]; }
         }
         return best;
     }
@@ -139,7 +150,7 @@ public sealed class FrameInterpolator
             {
                 var p = _prev.Matrices[j];
                 c.ModelView = Blend(p.ModelView, c.ModelView, tf, TeleportDistance);
-                c.Projection = Matrix4x4.Lerp(p.Projection, c.Projection, tf);
+                c.Projection = BlendProjection(p, c, tf);
             }
             else if (i > 0)
             {
@@ -158,9 +169,19 @@ public sealed class FrameInterpolator
         {
             if (_match[i] < 0) continue;
             if (_cur.Matrices[i].Projection == curProj)
-                return Matrix4x4.Lerp(_prev.Matrices[_match[i]].Projection, curProj, t);
+                return BlendProjection(_prev.Matrices[_match[i]], _cur.Matrices[i], t);
         }
         return curProj;
+    }
+
+    /// <summary>Camera blend: when both frames loaded perspective and view separately, the view (rotation +
+    /// position) is blended rigidly and the perspective linearly; blending the product directly shears nearby
+    /// geometry during fast camera moves.</summary>
+    private static Matrix4x4 BlendProjection(in MatrixPair p, in MatrixPair c, float t)
+    {
+        if (p.HasSplit && c.HasSplit)
+            return Blend(p.View, c.View, t, float.MaxValue) * Matrix4x4.Lerp(p.Perspective, c.Perspective, t);
+        return Matrix4x4.Lerp(p.Projection, c.Projection, t);
     }
 
     /// <summary>Blends two affine transforms: scale and translation linearly, rotation by quaternion slerp.</summary>

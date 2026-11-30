@@ -56,10 +56,23 @@ public sealed class Settings
 
     public void Save()
     {
+        // Launcher and players may save at the same moment: unique temp file, retried replace, never fatal.
         Directory.CreateDirectory(AppPaths.Root);
-        string tmp = AppPaths.Settings + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(this, Options));
-        File.Move(tmp, AppPaths.Settings, overwrite: true);
+        string tmp = $"{AppPaths.Settings}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllText(tmp, JsonSerializer.Serialize(this, Options));
+            for (int attempt = 0; ; attempt++)
+            {
+                try { File.Move(tmp, AppPaths.Settings, overwrite: true); return; }
+                catch (IOException) when (attempt < 20) { Thread.Sleep(25); }
+            }
+        }
+        catch (Exception e)
+        {
+            Zelda64.Platform.Log.Warn($"settings.json not saved: {e.Message}");
+            try { File.Delete(tmp); } catch { }
+        }
     }
 
     public HackState HackFor(string gameId, string hackId)
