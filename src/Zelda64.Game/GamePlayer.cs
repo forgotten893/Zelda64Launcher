@@ -20,6 +20,8 @@ public sealed class PlayerOptions
     /// <summary>Thumbnail every N fields into contact sheets (0 = off; defaults to 4 when --capture-dir is given).</summary>
     public int SheetEvery = -1;
     public string? LoadState;
+    public long OpenMenuAt = -1;
+    public string? StateOnControl;
     public readonly List<(long Field, string Path)> SaveStates = [];
 
     public static PlayerOptions Parse(string[] args)
@@ -49,6 +51,8 @@ public sealed class PlayerOptions
                 case "--benchmark": o.Benchmark = true; break;
                 case "--sheet-every": o.SheetEvery = int.Parse(Next()); break;
                 case "--load-state": o.LoadState = Next(); break;
+                case "--open-menu-at": o.OpenMenuAt = long.Parse(Next()); break;
+                case "--state-on-control": o.StateOnControl = Next(); break;
                 case "--save-state-at":
                 {
                     string v = Next();
@@ -71,7 +75,9 @@ public static class GamePlayer
     public static int Run(GameInfo game, string[] args)
     {
         var opt = PlayerOptions.Parse(args);
-        Log.FilePath = Path.Combine(AppPaths.Logs, $"{game.Id}-{DateTime.Now:yyyyMMdd-HHmmss}.log");
+        string tag = opt.HackId ?? (opt.HackPath != null ? Path.GetFileNameWithoutExtension(opt.HackPath) : null) ?? "";
+        tag = string.Concat(tag.Select(ch => char.IsLetterOrDigit(ch) || ch is '-' or '_' ? ch : '_'));
+        Log.FilePath = Path.Combine(AppPaths.Logs, $"{game.Id}{(tag.Length > 0 ? "-" + tag : "")}-{DateTime.Now:yyyyMMdd-HHmmss-fff}.log");
         Log.Info($"{game.Name} player starting ({string.Join(' ', args)})");
         try
         {
@@ -119,6 +125,21 @@ public static class GamePlayer
         var gfx = new GfxHle();
         machine.Rsp = gfx;
         var interp = new FrameInterpolator();
+        var audioHle = new AudioHle();
+        gfx.AudioTask = audioHle.Run;
+        using var audioOut = opt.Benchmark ? null : new AudioOutput(32000);
+        short[] audioTmp = new short[8192];
+        int audioRate = 0;
+        machine.AudioBuffer += (data, freq) =>
+        {
+            if (audioOut == null || !audioOut.Available) return;
+            if (freq != audioRate) { audioRate = freq; audioOut.SetSampleRate(freq); }
+            if (audioOut.QueuedMs > 200) return; // fell behind (e.g. after a pause): drop rather than lag
+            var span = data.Span;
+            int n = Math.Min(span.Length / 2, audioTmp.Length);
+            for (int i = 0; i < n; i++) audioTmp[i] = (short)(span[i * 2] << 8 | span[i * 2 + 1]);
+            audioOut.Queue(audioTmp.AsSpan(0, n));
+        };
         gfx.FrameRecorded += f => interp.Push(f, machine.Fields);
         machine.Controllers[0].RumbleChanged += on =>
         {
@@ -136,7 +157,8 @@ public static class GamePlayer
         }
         Log.Info($"Video: Vulkan on {vk.GpuName}, present mode {vk.PresentMode}, interpolation {(settings.Interpolation ? "on" : "off")}, target {settings.FrameRate}");
 
-        double outputHz = settings.FrameRate switch
+        double outputHz;
+        outputHz = settings.FrameRate switch
         {
             FrameRateMode.Fps120 => 120,
             FrameRateMode.MatchDisplay => Math.Max(30, window.RefreshRate),
@@ -154,26 +176,83 @@ public static class GamePlayer
         int sheetEvery = opt.SheetEvery >= 0 ? opt.SheetEvery : (opt.CaptureDir != null ? 4 : 0);
         using var sheet = sheetEvery > 0 ? new ContactSheet(captureDir, game.Id + (hackId != null ? "-" + hackId : "")) : null;
         var cpuTime = new Stopwatch();
+        double lastHeartbeat = 0;
+        var ui = new UiInput(input);
+        using var menu = new InGameMenu(settings);
+        using var compositor = new UiCompositor(vk);
+        var bootState = new MemoryStream();
+        if (opt.LoadState == null) machine.SaveState(bootState);
+        menu.ShowToast($"{game.ShortName}: Back / F1 opens the menu", 4);
+        void QuickSave()
+        {
+            using (var fs = File.Create(quickState)) machine.SaveState(fs);
+            WritePlay(quickState, hooks.Play);
+            Log.Info($"Quick save state at field {machine.Fields}");
+            menu.ShowToast("State saved");
+        }
+        void QuickLoad()
+        {
+            if (!File.Exists(quickState)) { menu.ShowToast("No saved state yet"); return; }
+            using (var fs = File.OpenRead(quickState)) machine.LoadState(fs);
+            hooks.Resync(ReadPlay(quickState));
+            Log.Info($"Quick load state (field {machine.Fields})");
+            fieldsAtStart = machine.Fields; emuStart = clock.Elapsed.TotalSeconds;
+            menu.ShowToast("State loaded");
+        }
+        void ApplyVideo()
+        {
+            vk.VSync = settings.VSync;
+            outputHz = settings.FrameRate switch { FrameRateMode.Fps120 => 120, FrameRateMode.MatchDisplay => Math.Max(30, window.RefreshRate), _ => 60 };
+            pacer.TargetHz = outputHz;
+            interpolate = settings.Interpolation && settings.FrameRate != FrameRateMode.Original;
+            mapper.GyroEnabled = settings.GyroAim;
+            Log.Info($"Video settings: V-Sync {(settings.VSync ? "on" : "off")}, {settings.FrameRate}, interpolation {(interpolate ? "on" : "off")}");
+        }
 
         while (!window.CloseRequested)
         {
             var events = window.PumpEvents();
             input.Update(events);
+            ui.Update();
+            bool openMenu = false;
+            foreach (var p in input.Gamepads) if (p.Pressed(GamepadButton.Back) || p.Pressed(GamepadButton.Guide)) openMenu = true;
             foreach (var e in events)
             {
                 if (e is KeyEvent { Down: true, Key: Scancode.F11 }) window.ToggleFullscreen();
-                if (e is KeyEvent { Down: true, Key: Scancode.Escape } && !window.Fullscreen) window.CloseRequested = true;
-                if (e is KeyEvent { Down: true, Key: Scancode.F5 }) { using (var fs = File.Create(quickState)) machine.SaveState(fs); WritePlay(quickState, hooks.Play); Log.Info($"Quick save state at field {machine.Fields}"); }
-                if (e is KeyEvent { Down: true, Key: Scancode.F7 } && File.Exists(quickState)) { using (var fs = File.OpenRead(quickState)) machine.LoadState(fs); hooks.Resync(ReadPlay(quickState)); Log.Info($"Quick load state (field {machine.Fields})"); fieldsAtStart = machine.Fields; emuStart = clock.Elapsed.TotalSeconds; }
+                if (e is KeyEvent { Down: true, Repeat: false, Key: Scancode.Escape or Scancode.F1 }) openMenu = true;
+                if (e is KeyEvent { Down: true, Key: Scancode.F5 }) QuickSave();
+                if (e is KeyEvent { Down: true, Key: Scancode.F7 }) QuickLoad();
                 if (e is KeyEvent { Down: true, Key: Scancode.F12 }) vk.RequestCapture(Path.Combine(captureDir, $"{game.Id}-{DateTime.Now:yyyyMMdd-HHmmss}.png"));
+            }
+
+            if (machine.Fields == opt.OpenMenuAt && !menu.Open) openMenu = true;
+            if (openMenu && !menu.Open) { menu.Open = true; openMenu = false; Log.Info("Menu opened"); }
+            if (menu.Open)
+            {
+                var cmd = openMenu ? InGameMenu.Command.Resume : menu.Update(ui);
+                switch (cmd)
+                {
+                    case InGameMenu.Command.Resume: menu.Open = false; fieldsAtStart = machine.Fields; emuStart = clock.Elapsed.TotalSeconds; break;
+                    case InGameMenu.Command.VideoChanged: ApplyVideo(); break;
+                    case InGameMenu.Command.SaveState: QuickSave(); menu.Open = false; fieldsAtStart = machine.Fields; emuStart = clock.Elapsed.TotalSeconds; break;
+                    case InGameMenu.Command.LoadState: QuickLoad(); menu.Open = false; break;
+                    case InGameMenu.Command.Reset:
+                        if (bootState.Length > 0) { bootState.Position = 0; machine.LoadState(bootState); hooks.Resync(0); }
+                        menu.Open = false; fieldsAtStart = machine.Fields; emuStart = clock.Elapsed.TotalSeconds;
+                        Log.Info("Game reset");
+                        break;
+                    case InGameMenu.Command.Quit: window.CloseRequested = true; break;
+                }
             }
 
             // Emulation runs at 60 fields per second of wall time (or as fast as possible when benchmarking).
             double now = clock.Elapsed.TotalSeconds;
+            if (menu.Open) { fieldsAtStart = machine.Fields; emuStart = now; }
             long due = opt.Benchmark ? machine.Fields + 1 : fieldsAtStart + (long)((now - emuStart) * 60.0);
             int ran = 0;
             while (machine.Fields < due && ran < 4)
             {
+                mapper.AimActive = hooks.IsFirstPerson;
                 mapper.Apply(input, machine.Controllers[0], machine.Fields);
                 cpuTime.Start();
                 machine.RunField();
@@ -185,6 +264,11 @@ public static class GamePlayer
             // Fractional position between fields drives interpolation at output rates above 60 Hz.
             double fieldPhase = opt.Benchmark ? 1 : Math.Clamp((now - emuStart) * 60.0 - (machine.Fields - fieldsAtStart) + 1, 0, 1);
 
+            // Benchmark/test runs render every output frame of a field deterministically (e.g. 2 per field at 120 FPS).
+            int subFrames = opt.Benchmark ? Math.Max(1, (int)Math.Round(outputHz / 60)) : 1;
+            for (int sub = 0; sub < subFrames; sub++)
+            {
+            if (opt.Benchmark) fieldPhase = (sub + 1.0) / subFrames;
             var vf = vk.BeginFrame();
             if (vf != null)
             {
@@ -196,11 +280,14 @@ public static class GamePlayer
                     renderer.Present(vf, machine.ViOrigin, (int)machine.ViWidth, latest: frame);
                     framesRendered++;
                 }
+                if (menu.Draw((int)vf.Extent.Width, (int)vf.Extent.Height, ui.PromptFamily))
+                    compositor.Composite(vf, menu.Layer, UiScaleMode.Stretch);
                 bool fullCapture = captures.Count > 0 && machine.Fields >= captures.Peek();
-                if (sheet != null && !fullCapture && ran > 0 && machine.Fields % sheetEvery == 0)
+                if (sheet != null && !fullCapture && ran > 0 && (machine.Fields * subFrames + sub) % sheetEvery == 0)
                 {
                     long fieldNow = machine.Fields;
-                    string? note = hooks.PlayerHasControl ? "ctrl" : hooks.InGameplay ? $"cs{hooks.CutsceneState}" : null;
+                    string? note = (hooks.PlayerHasControl ? "ctrl" : hooks.InGameplay ? $"cs{hooks.CutsceneState}" : "") +
+                                   (subFrames > 1 ? $" +{fieldPhase:0.##}" : "");
                     vk.RequestCapture(bmp => sheet.Add(bmp, fieldNow, note));
                 }
                 if (fullCapture)
@@ -212,7 +299,15 @@ public static class GamePlayer
                 }
                 vk.EndFrame(vf);
             }
+            }
 
+            if (opt.StateOnControl != null && hooks.PlayerHasControl && ran > 0)
+            {
+                using (var fs = File.Create(opt.StateOnControl)) machine.SaveState(fs);
+                WritePlay(opt.StateOnControl, hooks.Play);
+                Log.Info($"Player has control at field {machine.Fields}: saved state {opt.StateOnControl}");
+                opt.StateOnControl = null;
+            }
             foreach (var (sf, sp) in opt.SaveStates)
                 if (sf == machine.Fields && ran > 0) { using (var fs = File.Create(sp)) machine.SaveState(fs); WritePlay(sp, hooks.Play); Log.Info($"Saved state {sp} at field {sf}"); }
             if (machine.Cart.SaveDirty && machine.Fields - lastSaveCheck > 60)
@@ -226,7 +321,13 @@ public static class GamePlayer
                          $"Link at {hooks.PlayerPosition?.ToString("F0") ?? "-"}, entrance 0x{hooks.Entrance:X4}");
             if (machine.Fields % 600 == 0 && ran > 0)
                 Log.Info($"field {machine.Fields}: {pacer.MeasuredFps:F1} fps out, cpu {cpuTime.Elapsed.TotalMilliseconds / Math.Max(1, machine.Fields):F2} ms/field, " +
-                         $"gfx tasks {gfx.TaskNumber}, ucode {string.Join(" | ", gfx.MicrocodeNames.Values.Distinct())}");
+                         $"gfx tasks {gfx.TaskNumber}, ucode {string.Join(" | ", gfx.MicrocodeNames.Values.Distinct())}; " +
+                         $"interpolation {(interpolate ? "on" : "off")}: {interp.PairsMatched}/{interp.PairsSeen} matrices matched, {interp.Cuts}/{interp.FramesPushed} frames cut, game frame every {interp.Interval} fields");
+            if (clock.Elapsed.TotalSeconds - lastHeartbeat >= 10)
+            {
+                lastHeartbeat = clock.Elapsed.TotalSeconds;
+                Log.Info($"heartbeat: field {machine.Fields}, {framesRendered} frames rendered, menu {(menu.Open ? "open" : "closed")}, gameMode {hooks.GameMode}, cutscene {hooks.CutsceneState}, pc {machine.Cpu.Pc:X8}");
+            }
             if (opt.ExitAfterFields > 0 && machine.Fields >= opt.ExitAfterFields && captures.Count == 0) break;
             if (!opt.Benchmark) pacer.Wait();
         }

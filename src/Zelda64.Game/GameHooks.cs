@@ -38,7 +38,7 @@ public sealed class GameHooks
     public uint Play { get; private set; }
 
     // PlayState offsets (decomp): actorCtx.actorLists[ACTORCAT_PLAYER].head, csCtx.state; Actor.world.pos at +0x24.
-    private uint PlayerPtrOffset => _game.Id == "oot" ? 0x1C44u : 0x1CD8u;
+    private uint PlayerPtrOffset => _game.Id == "oot" ? 0x1C44u : 0x1CCCu; // MM list entries are 12 bytes
     private uint CsStateOffset => _game.Id == "oot" ? 0x1D6Cu : 0x1F2Cu;
 
     private uint Ram32(uint va) => _m.Read32(va & 0x1FFFFFFF);
@@ -53,6 +53,19 @@ public sealed class GameHooks
             uint player = Ram32(Play + PlayerPtrOffset);
             if ((player & 0xFF000000) != 0x80000000) return null;
             return new System.Numerics.Vector3(RamF(player + 0x24), RamF(player + 0x28), RamF(player + 0x2C));
+        }
+    }
+
+    /// <summary>Player.stateFlags1 bit 20: first-person view (aiming the slingshot, bow, hookshot, looking around).</summary>
+    public bool IsFirstPerson
+    {
+        get
+        {
+            if (Play == 0) return false;
+            uint player = Ram32(Play + PlayerPtrOffset);
+            if ((player & 0xFF000000) != 0x80000000) return false;
+            uint flags = Ram32(player + (_game.Id == "oot" ? 0x67Cu : 0xA6Cu));
+            return (flags & (1u << 20)) != 0;
         }
     }
 

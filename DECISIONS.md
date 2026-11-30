@@ -24,3 +24,31 @@ Interview answers referred to as Q1-Q11 (round 1), R1-R6 (round 2), S1-S3 (round
 | N3 | 1 cycle per instruction, COUNT at half the cycle rate; branch-to-self idle loops skip to the next event. | Simplest timing that keeps game logic on time; idle skipping keeps the interpreter from spinning the OS idle thread. |
 | N4 | RSP tasks are recognised from the OSTask in DMEM and done in C#; on completion the SP gets halt + broke + SIG2 (task done), graphics tasks also raise the DP interrupt. | libultra's exception handler only treats a task as finished when SIG2 is set (found by tracing MM's scheduler with a local symbol map). |
 | N5 | SI DMA addresses are 8-byte aligned, not 64. | The first version masked to 64 bytes and fed the PIF the wrong buffer. |
+| N6 | Save states serialise the whole machine; the PlayState pointer is stored beside a state (".play"). | Needed to test gameplay without replaying 5 minutes of intro; also offered to players (pause menu, F5/F7). |
+
+## Graphics
+
+| # | Decision | Reason |
+|---|----------|--------|
+| G1 | Display lists are interpreted on the CPU into a draw list; vertices stay in object space with their (modelview, projection) pair; the GPU applies the matrices. | Transform-based interpolation: an in-between frame is the newest frame re-rendered with blended matrices. Lighting/texgen are computed at load time (they barely change between frames). |
+| G2 | One uber shader implements the colour combiner (both cycles) with manual texture wrap/clamp/mirror and filtering; blending is fixed-function, picked from the blender bits (opaque / alpha / additive); the fog blender cycle is done in the shader. | Covers the RDP modes both games use without a shader per combiner. |
+| G3 | Every N64 colour image gets a persistent GPU render target scaled by an integer factor (auto: window height / 240); the presented image is the framebuffer the newest frame drew into. | Rendering is decoupled from VI timing; the VI origin lags a frame behind and pointed at stale buffers (file select came out black). |
+| G4 | Filled rectangles only use the fill colour in fill mode; in 1/2-cycle mode they go through combiner and blender. | OoT's file-select fade is a 1-cycle rectangle with prim alpha 0. |
+| G5 | 32-bit textures use TMEM's split banks (RG low, BA high), addressed per bank with the tile's line stride. | The first version halved the addresses and garbled the title logo. |
+| G6 | OoT's JPEG task (pre-rendered rooms) is done in C# (dequantise, IDCT, YCbCr to RGBA5551); S2DEX BG_COPY / BG_1CYC are drawn from RDRAM. Microcode switches (G_LOAD_UCODE) are tracked; other S2DEX object commands are skipped for now. | Link's house and other interiors are a JPEG background plus invisible depth geometry. |
+| G7 | Interpolation matching: explicit game tags when present, otherwise the RDRAM address of the first vertex batch drawn with a matrix plus its occurrence index; models whose occurrence count changes between frames (effects spawning) are not interpolated; translations jumping more than 600 units snap; a big change of the main projection counts as a camera cut. Unmatched geometry still follows the interpolated camera. | Works without game patches for most geometry and degrades gracefully for new actors/effects in romhacks. Game-specific tags are added on top. |
+
+## Audio
+
+| # | Decision | Reason |
+|---|----------|--------|
+| A1 | Audio tasks complete without producing sound for now (deferred). | Not part of the playable-demo definition; the envelope mixer / resampler of the Zelda audio microcode is a sizeable job, scheduled after the demo requirements. |
+
+## Launcher and romhacks
+
+| # | Decision | Reason |
+|---|----------|--------|
+| L1 | Launcher and pause menu are drawn with SkiaSharp into a layer composited on the Vulkan swapchain; everything is reachable with D-pad/stick + A/B/X/Y (keyboard optional). | Controller-only use was a requirement; same stack as Echoes of Weyard. |
+| L2 | A romhack is a .bps in mods/&lt;game&gt;/ (R3): "Add .bps" validates and copies it, drop-ins are picked up by a folder rescan, the patch is applied to the verified clean ROM in memory at every launch, a hack whose file is gone cannot be launched. Saves live in saves/&lt;game&gt;/&lt;hack&gt;/. | Owner's "like DLC" model; patched ROMs never touch the disk. |
+| L3 | Hack validation: patch CRC, source CRC against all byte orders of the clean ROM (naming the expected version when it differs), target size, microcode scan (F3DEX3 rejected with an explanation, unknown microcode warned). | Clear rejections instead of crashes. Because the whole game runs on the interpreter, hacks that rebuild the game from source are not rejected for that reason. |
+| L4 | While a game runs, the launcher closes its SDL gamepads and waits. | Lets the game own the Steam Controller (lizard mode off, sensors on). |

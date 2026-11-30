@@ -30,6 +30,8 @@ public sealed class FrameInterpolator
     public int Interval => _interval;
     public bool LastWasCut => _cameraCut;
     public int MatchedCount { get; private set; }
+    /// <summary>Statistics since start: frames pushed, matrices seen / matched, camera cuts.</summary>
+    public long FramesPushed, PairsSeen, PairsMatched, Cuts;
 
     public void Push(DrawFrame f, long field)
     {
@@ -42,6 +44,10 @@ public sealed class FrameInterpolator
         BuildMatch();
         _cameraCut = ForceCut || DetectCut();
         ForceCut = false;
+        FramesPushed++;
+        PairsSeen += Math.Max(0, _cur.Matrices.Count - 1);
+        PairsMatched += MatchedCount;
+        if (_cameraCut) Cuts++;
     }
 
     private void BuildMatch()
