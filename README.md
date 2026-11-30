@@ -57,7 +57,9 @@ F12 screenshot.
 The players accept `--capture`, `--capture-every`, `--sheet-every`, `--press field:Buttons[:fields][:x,y]`,
 `--benchmark`, `--load-state`, `--save-state-at`, `--state-on-control` and `--exit-after` so behaviour can be checked
 from logs and captured frames; the launcher accepts `--install-hack <oot|mm> <file.bps>...` and a UI `--script`.
-Logs are in `%LOCALAPPDATA%\Zelda64Launcher\logs`.
+Logs are in `%LOCALAPPDATA%\Zelda64Launcher\logs`. Debug switches: `ZELDA64_DUMP_TASKS=first-last` writes the draw
+lists of those graphics tasks next to the captures; `ZELDA64_FB_WRITEBACK=1` copies rendered framebuffers back into
+emulated RAM each game frame (experimental, costs a GPU sync).
 
 Unit tests: `dotnet test tests\Zelda64.Rom.Tests`. Tests against real ROMs/patches run when these point at your own
 files (they skip otherwise): `ZELDA64_TEST_BASE` (clean USA ROMs), `ZELDA64_TEST_PATCHES` (.bps files),

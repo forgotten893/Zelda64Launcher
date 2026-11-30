@@ -40,6 +40,8 @@ public sealed unsafe class N64Renderer : IDisposable
         public ImageView ColorView, DepthView;
         public ImageLayout ColorLayout = ImageLayout.Undefined, DepthLayout = ImageLayout.Undefined;
         public bool PendingDepthClear = true, Fresh = true;
+        // Copy of the colour image for draws that read this framebuffer as a texture.
+        public VkImage Snap; public DeviceMemory SnapMem; public ImageView SnapView; public bool SnapValid;
         public uint DepthAddress;
         public long LastUsed;
     }
@@ -196,6 +198,7 @@ public sealed unsafe class N64Renderer : IDisposable
         _ctx.WaitIdle();
         _vk.DestroyImageView(_device, t.ColorView, null); _vk.DestroyImage(_device, t.Color, null); _vk.FreeMemory(_device, t.ColorMem, null);
         _vk.DestroyImageView(_device, t.DepthView, null); _vk.DestroyImage(_device, t.Depth, null); _vk.FreeMemory(_device, t.DepthMem, null);
+        if (t.Snap.Handle != 0) { _vk.DestroyImageView(_device, t.SnapView, null); _vk.DestroyImage(_device, t.Snap, null); _vk.FreeMemory(_device, t.SnapMem, null); }
         _targets.Remove((t.Address, t.Width));
     }
 
@@ -301,7 +304,7 @@ public sealed unsafe class N64Renderer : IDisposable
         return (flags, blend);
     }
 
-    private static GpuState ToGpu(in DrawState s, uint blendFlags, int kind)
+    private static GpuState ToGpu(in DrawState s, uint blendFlags, int kind, int scale)
     {
         var g = new GpuState
         {
@@ -312,6 +315,8 @@ public sealed unsafe class N64Renderer : IDisposable
         };
         Tex(s.Tex0, out g.T0a, out g.T0b, out g.T0Mask, out g.T0MaskT, out g.T0Flags, out g.T0Valid);
         Tex(s.Tex1, out g.T1a, out g.T1b, out g.T1Mask, out g.T1MaskT, out g.T1Flags, out g.T1Valid);
+        if (s.Tex0.FramebufferAddress != 0) g.T0Valid = Math.Max(1, scale);
+        if (s.Tex1.FramebufferAddress != 0) g.T1Valid = Math.Max(1, scale);
         return g;
     }
 
@@ -328,15 +333,28 @@ public sealed unsafe class N64Renderer : IDisposable
     /// <summary>Renders a recorded frame into its GPU targets with the given matrices (same count as
     /// frame.Matrices; interpolated or not). Records into the frame's command buffer.</summary>
     public void Render(VulkanFrame vf, DrawFrame frame, ReadOnlySpan<MatrixPair> matrices, ReadOnlySpan<DrawState> stateOverride = default)
+        => RenderInto(vf.CommandBuffer, _slots[vf.FrameIndex], vf.Extent.Height, frame, matrices, stateOverride);
+
+    private Slot? _offscreenSlot;
+
+    /// <summary>Draws a frame that was superseded before it could be shown (several graphics tasks in one field):
+    /// its draws can target offscreen buffers that later frames read (MM's pause background). Synchronous, own
+    /// resources, nothing presented.</summary>
+    public void RenderOffscreen(DrawFrame frame, uint windowHeight)
+    {
+        _offscreenSlot ??= CreateSlot();
+        var mats = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(frame.Matrices).ToArray();
+        _ctx.ImmediateSubmit(cmd => RenderInto(cmd, _offscreenSlot, windowHeight, frame, mats, default));
+    }
+
+    private void RenderInto(CommandBuffer cmd, Slot slot, uint windowHeight, DrawFrame frame, ReadOnlySpan<MatrixPair> matrices, ReadOnlySpan<DrawState> stateOverride)
     {
         _renderNumber++;
-        var slot = _slots[vf.FrameIndex];
-        var cmd = vf.CommandBuffer;
         foreach (var d in slot.DeferredDelete) DestroyTexture(d);
         slot.DeferredDelete.Clear();
         _vk.ResetDescriptorPool(_device, slot.Pool, 0);
 
-        int scale = ResolutionScale > 0 ? ResolutionScale : Math.Clamp((int)vf.Extent.Height / 240, 1, 8);
+        int scale = ResolutionScale > 0 ? ResolutionScale : Math.Clamp((int)windowHeight / 240, 1, 8);
         ActiveScale = scale;
 
         // Upload geometry, matrices and states.
@@ -361,7 +379,7 @@ public sealed unsafe class N64Renderer : IDisposable
             var st = stateOverride.IsEmpty ? frame.States[i] : stateOverride[i];
             var (flags, blend) = BlendFor(st);
             blends[i] = blend;
-            gs[i] = ToGpu(st, flags, 0);
+            gs[i] = ToGpu(st, flags, 0, scale);
         }
         foreach (var call in frame.Calls)
             if (call.Kind == DrawKind.FillRect) { gs[call.StateIndex].BlendFlags |= BfFill; gs[call.StateIndex].Fill = frame.Vertices.Count > call.FirstVertex ? frame.Vertices[call.FirstVertex].Color : gs[call.StateIndex].Fill; }
@@ -383,7 +401,8 @@ public sealed unsafe class N64Renderer : IDisposable
         // Draw.
         Target? current = null;
         var vb = slot.Vertices; ulong vbOffset = 0;
-        var set1Cache = new Dictionary<(int, int), DescriptorSet>();
+        var set1Cache = new Dictionary<(ulong, ulong), DescriptorSet>();
+        foreach (var t in _targets.Values) t.SnapValid = false;
         var pushData = stackalloc float[4];
         foreach (var call in frame.Calls)
         {
@@ -410,7 +429,17 @@ public sealed unsafe class N64Renderer : IDisposable
                 var s0 = slot.Set0;
                 _vk.CmdBindDescriptorSets(cmd, PipelineBindPoint.Graphics, _layout, 0, 1, &s0, 0, null);
             }
-            var state = frame.States[call.StateIndex];
+            var state = stateOverride.IsEmpty ? frame.States[call.StateIndex] : stateOverride[call.StateIndex];
+            foreach (uint fb in (ReadOnlySpan<uint>)[state.Tex0.FramebufferAddress, state.Tex1.FramebufferAddress])
+            {
+                if (fb == 0) continue;
+                var srcT = FindByAddress(fb);
+                if (srcT == null || srcT.SnapValid) continue;
+                _vk.CmdEndRendering(cmd);
+                Snapshot(cmd, srcT);
+                BeginTarget(cmd, target);
+            }
+            target.SnapValid = false; // this draw changes the target: later reads need a new snapshot
             var blend = call.Kind == DrawKind.FillRect ? BlendKind.Opaque : blends[call.StateIndex];
             _vk.CmdBindPipeline(cmd, PipelineBindPoint.Graphics, _pipelines[(int)blend]);
             bool depthTest = call.DepthTest && call.Kind == DrawKind.Triangles;
@@ -426,8 +455,9 @@ public sealed unsafe class N64Renderer : IDisposable
             int ex = Math.Clamp((int)MathF.Ceiling(scis.Z * sc), sx, target.Width * sc), ey = Math.Clamp((int)MathF.Ceiling(scis.W * sc), sy, target.Height * sc);
             var rect = new Rect2D(new Offset2D(sx, sy), new Extent2D((uint)(ex - sx), (uint)(ey - sy)));
             _vk.CmdSetScissor(cmd, 0, 1, in rect);
-            var key = (state.Tex0.TextureId, state.Tex1.TextureId);
-            if (!set1Cache.TryGetValue(key, out var set1)) set1Cache[key] = set1 = TextureSet(slot, frame, key.Item1, key.Item2);
+            var v0 = ViewFor(frame, state.Tex0); var v1 = ViewFor(frame, state.Tex1);
+            var key = (v0.Handle, v1.Handle);
+            if (!set1Cache.TryGetValue(key, out var set1)) set1Cache[key] = set1 = TextureSet(slot, v0, v1);
             _vk.CmdBindDescriptorSets(cmd, PipelineBindPoint.Graphics, _layout, 1, 1, &set1, 0, null);
             ((uint*)pushData)[0] = (uint)call.StateIndex;
             ((uint*)pushData)[1] = 0;
@@ -482,19 +512,59 @@ public sealed unsafe class N64Renderer : IDisposable
         _vk.CmdSetViewport(cmd, 0, 1, in viewport);
     }
 
-    private DescriptorSet TextureSet(Slot slot, DrawFrame frame, int t0, int t1)
+    private DescriptorSet TextureSet(Slot slot, ImageView view0, ImageView view1)
     {
         var l1 = _set1Layout;
         var ai = new DescriptorSetAllocateInfo { SType = StructureType.DescriptorSetAllocateInfo, DescriptorPool = slot.Pool, DescriptorSetCount = 1, PSetLayouts = &l1 };
         VulkanContext.Check(_vk.AllocateDescriptorSets(_device, in ai, out var set), "set1");
         var ii = stackalloc DescriptorImageInfo[2];
-        ii[0] = new DescriptorImageInfo { Sampler = _nearest, ImageView = ViewFor(frame, t0), ImageLayout = ImageLayout.ShaderReadOnlyOptimal };
-        ii[1] = new DescriptorImageInfo { Sampler = _nearest, ImageView = ViewFor(frame, t1), ImageLayout = ImageLayout.ShaderReadOnlyOptimal };
+        ii[0] = new DescriptorImageInfo { Sampler = _nearest, ImageView = view0, ImageLayout = ImageLayout.ShaderReadOnlyOptimal };
+        ii[1] = new DescriptorImageInfo { Sampler = _nearest, ImageView = view1, ImageLayout = ImageLayout.ShaderReadOnlyOptimal };
         var w = stackalloc WriteDescriptorSet[2];
         w[0] = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = set, DstBinding = 0, DescriptorCount = 1, DescriptorType = DescriptorType.CombinedImageSampler, PImageInfo = &ii[0] };
         w[1] = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = set, DstBinding = 1, DescriptorCount = 1, DescriptorType = DescriptorType.CombinedImageSampler, PImageInfo = &ii[1] };
         _vk.UpdateDescriptorSets(_device, 2, w, 0, null);
         return set;
+    }
+
+    private ImageView ViewFor(DrawFrame frame, in TextureBinding b)
+    {
+        if (b.FramebufferAddress != 0)
+        {
+            var t = FindByAddress(b.FramebufferAddress);
+            return t != null && t.Snap.Handle != 0 ? t.SnapView : _white.View;
+        }
+        return ViewFor(frame, b.TextureId);
+    }
+
+    private Target? FindByAddress(uint address)
+    {
+        foreach (var t in _targets.Values) if (t.Address == address && !t.Fresh) return t;
+        return null;
+    }
+
+    /// <summary>Copies a target's colour image into its snapshot (outside a render pass).</summary>
+    private void Snapshot(CommandBuffer cmd, Target t)
+    {
+        uint w = (uint)(t.Width * t.Scale), h = (uint)(t.Height * t.Scale);
+        if (t.Snap.Handle == 0)
+        {
+            (t.Snap, t.SnapMem) = _ctx.CreateImage(w, h, ColorFormat, ImageUsageFlags.SampledBit | ImageUsageFlags.TransferDstBit);
+            t.SnapView = _ctx.CreateImageView(t.Snap, ColorFormat, ImageAspectFlags.ColorBit);
+            _ctx.CmdImageBarrier(cmd, t.Snap, ImageLayout.Undefined, ImageLayout.ShaderReadOnlyOptimal);
+        }
+        _ctx.CmdImageBarrier(cmd, t.Color, t.ColorLayout, ImageLayout.TransferSrcOptimal);
+        t.ColorLayout = ImageLayout.TransferSrcOptimal;
+        _ctx.CmdImageBarrier(cmd, t.Snap, ImageLayout.ShaderReadOnlyOptimal, ImageLayout.TransferDstOptimal);
+        var region = new ImageCopy
+        {
+            SrcSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
+            DstSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
+            Extent = new Extent3D(w, h, 1),
+        };
+        _vk.CmdCopyImage(cmd, t.Color, ImageLayout.TransferSrcOptimal, t.Snap, ImageLayout.TransferDstOptimal, 1, &region);
+        _ctx.CmdImageBarrier(cmd, t.Snap, ImageLayout.TransferDstOptimal, ImageLayout.ShaderReadOnlyOptimal);
+        t.SnapValid = true;
     }
 
     private ImageView ViewFor(DrawFrame frame, int id)
@@ -549,6 +619,86 @@ public sealed unsafe class N64Renderer : IDisposable
         _vk.DestroyImageView(_device, t.View, null);
         _vk.DestroyImage(_device, t.Image, null);
         _vk.FreeMemory(_device, t.Memory, null);
+    }
+
+    // ================================================================== framebuffer write-back
+    private VkImage _wbImage; private DeviceMemory _wbImageMem; private int _wbW, _wbH;
+    private VkBuffer _wbBuffer; private DeviceMemory _wbBufferMem; private void* _wbPtr; private ulong _wbCap;
+
+    /// <summary>Copies every colour image the frame drew into back to RDRAM at native size (RGBA5551 or 8888), so
+    /// game code that reads its framebuffers (pause-screen backgrounds, CPU effects, framebuffer textures in the
+    /// next frame) sees real pixels. Runs after the frame was submitted; waits for the GPU.</summary>
+    public void WriteBack(DrawFrame frame, byte[] rdram)
+    {
+        foreach (var info in frame.Targets)
+        {
+            if (!_targets.TryGetValue((info.Address, info.Width), out var t) || t.Fresh) continue;
+            if (info.Address == info.DepthAddress && info.Address != 0) continue;
+            int w = t.Width, h = Math.Min(t.Height, 240);
+            int bpp = info.Size == 3 ? 4 : 2;
+            if (info.Address + (ulong)(w * h * bpp) > (ulong)rdram.Length || w <= 0 || h <= 0) continue;
+            EnsureWriteBackResources(w, h);
+            var src = t;
+            _ctx.ImmediateSubmit(cmd =>
+            {
+                _ctx.CmdImageBarrier(cmd, src.Color, src.ColorLayout, ImageLayout.TransferSrcOptimal);
+                src.ColorLayout = ImageLayout.TransferSrcOptimal;
+                _ctx.CmdImageBarrier(cmd, _wbImage, ImageLayout.Undefined, ImageLayout.TransferDstOptimal);
+                var blit = new ImageBlit
+                {
+                    SrcSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
+                    DstSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
+                };
+                blit.SrcOffsets[0] = new Offset3D(0, 0, 0);
+                blit.SrcOffsets[1] = new Offset3D(w * src.Scale, h * src.Scale, 1);
+                blit.DstOffsets[0] = new Offset3D(0, 0, 0);
+                blit.DstOffsets[1] = new Offset3D(w, h, 1);
+                _vk.CmdBlitImage(cmd, src.Color, ImageLayout.TransferSrcOptimal, _wbImage, ImageLayout.TransferDstOptimal, 1, &blit, Filter.Linear);
+                _ctx.CmdImageBarrier(cmd, _wbImage, ImageLayout.TransferDstOptimal, ImageLayout.TransferSrcOptimal);
+                var copy = new BufferImageCopy
+                {
+                    ImageSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
+                    ImageExtent = new Extent3D((uint)w, (uint)h, 1),
+                };
+                _vk.CmdCopyImageToBuffer(cmd, _wbImage, ImageLayout.TransferSrcOptimal, _wbBuffer, 1, &copy);
+            });
+            var px = new ReadOnlySpan<uint>(_wbPtr, w * h);
+            uint a = info.Address;
+            for (int i = 0; i < w * h; i++)
+            {
+                uint c = px[i]; // R8G8B8A8 little-endian: R in the low byte
+                uint r = c & 0xFF, g = (c >> 8) & 0xFF, b = (c >> 16) & 0xFF;
+                if (bpp == 2)
+                {
+                    ushort v = (ushort)(((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | 1);
+                    rdram[a] = (byte)(v >> 8); rdram[a + 1] = (byte)v;
+                    a += 2;
+                }
+                else
+                {
+                    rdram[a] = (byte)r; rdram[a + 1] = (byte)g; rdram[a + 2] = (byte)b; rdram[a + 3] = 0xFF;
+                    a += 4;
+                }
+            }
+        }
+    }
+
+    private void EnsureWriteBackResources(int w, int h)
+    {
+        if (_wbImage.Handle == 0 || _wbW != w || _wbH != h)
+        {
+            if (_wbImage.Handle != 0) { _ctx.WaitIdle(); _vk.DestroyImage(_device, _wbImage, null); _vk.FreeMemory(_device, _wbImageMem, null); }
+            (_wbImage, _wbImageMem) = _ctx.CreateImage((uint)w, (uint)h, ColorFormat, ImageUsageFlags.TransferDstBit | ImageUsageFlags.TransferSrcBit);
+            _wbW = w; _wbH = h;
+        }
+        ulong need = (ulong)(w * h * 4);
+        if (_wbBuffer.Handle == 0 || _wbCap < need)
+        {
+            if (_wbBuffer.Handle != 0) { _vk.UnmapMemory(_device, _wbBufferMem); _vk.DestroyBuffer(_device, _wbBuffer, null); _vk.FreeMemory(_device, _wbBufferMem, null); }
+            (_wbBuffer, _wbBufferMem) = _ctx.CreateBuffer(need, BufferUsageFlags.TransferDstBit, MemoryPropertyFlags.HostVisibleBit | MemoryPropertyFlags.HostCoherentBit | MemoryPropertyFlags.HostCachedBit);
+            _wbPtr = _ctx.Map(_wbBufferMem);
+            _wbCap = need;
+        }
     }
 
     /// <summary>The GPU target for an N64 framebuffer address (the one the VI shows), if it was ever drawn.</summary>
@@ -612,13 +762,15 @@ public sealed unsafe class N64Renderer : IDisposable
         foreach (var t in _targets.Values.ToList()) DestroyTarget(t);
         foreach (var t in _textures.Values) DestroyTexture(t);
         DestroyTexture(_white);
-        foreach (var s in _slots)
+        foreach (var s in _offscreenSlot == null ? _slots : [.. _slots, _offscreenSlot])
         {
             foreach (var d in s.DeferredDelete) DestroyTexture(d);
             void Free(VkBuffer b, DeviceMemory m) { if (b.Handle != 0) { _vk.UnmapMemory(_device, m); _vk.DestroyBuffer(_device, b, null); _vk.FreeMemory(_device, m, null); } }
             Free(s.Vertices, s.VerticesMem); Free(s.Matrices, s.MatricesMem); Free(s.States, s.StatesMem); Free(s.Staging, s.StagingMem);
             _vk.DestroyDescriptorPool(_device, s.Pool, null);
         }
+        if (_wbImage.Handle != 0) { _vk.DestroyImage(_device, _wbImage, null); _vk.FreeMemory(_device, _wbImageMem, null); }
+        if (_wbBuffer.Handle != 0) { _vk.UnmapMemory(_device, _wbBufferMem); _vk.DestroyBuffer(_device, _wbBuffer, null); _vk.FreeMemory(_device, _wbBufferMem, null); }
         foreach (var p in _pipelines) _vk.DestroyPipeline(_device, p, null);
         _vk.DestroySampler(_device, _nearest, null);
         _vk.DestroyPipelineLayout(_device, _layout, null);

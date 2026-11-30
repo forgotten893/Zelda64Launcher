@@ -51,6 +51,10 @@ public struct TextureBinding
     public int MaskS, MaskT;  // 0 = no mask, else wrap at 1 << mask texels
     public float ShiftScaleS, ShiftScaleT;
     public float ClampMaxS, ClampMaxT; // (sh - sl), (th - tl) in texels
+    /// <summary>Non-zero: sample the GPU render target of this N64 framebuffer (address) instead of a decoded
+    /// texture; Width/Height are the framebuffer's size and Sl/Tl the negative texel origin of the load.</summary>
+    public uint FramebufferAddress;
+    public int FramebufferWidth;
 }
 
 /// <summary>Render state that ends a batch when it changes.</summary>
@@ -74,6 +78,7 @@ public struct DrawState
         GeometryMode == o.GeometryMode && Tex0.TextureId == o.Tex0.TextureId && Tex1.TextureId == o.Tex1.TextureId &&
         Tex0.Sl == o.Tex0.Sl && Tex0.Tl == o.Tex0.Tl && Tex1.Sl == o.Tex1.Sl && Tex1.Tl == o.Tex1.Tl &&
         Tex0.ShiftScaleS == o.Tex0.ShiftScaleS && Tex0.ShiftScaleT == o.Tex0.ShiftScaleT &&
+        Tex0.FramebufferAddress == o.Tex0.FramebufferAddress && Tex1.FramebufferAddress == o.Tex1.FramebufferAddress &&
         Scissor == o.Scissor && ConvertK == o.ConvertK && Fog == o.Fog;
 }
 
@@ -141,7 +146,7 @@ public sealed class DrawFrame
         {
             if (n++ >= maxCalls) { sb.AppendLine("  ..."); break; }
             var s = States[c.StateIndex];
-            sb.Append($"  {c.Kind} t{c.Target} v{c.FirstVertex}+{c.VertexCount} cyc {(s.OtherModeH >> 20) & 3} comb {s.Combine:X14} L {s.OtherModeL:X8} H {s.OtherModeH:X8} z {(c.DepthTest ? "T" : "-")}{(c.DepthWrite ? "W" : "-")} tex {s.Tex0.TextureId}/{s.Tex1.TextureId} prim {s.PrimColor} sc {s.Scissor}");
+            sb.Append($"  {c.Kind} t{c.Target} v{c.FirstVertex}+{c.VertexCount} cyc {(s.OtherModeH >> 20) & 3} comb {s.Combine:X14} L {s.OtherModeL:X8} H {s.OtherModeH:X8} z {(c.DepthTest ? "T" : "-")}{(c.DepthWrite ? "W" : "-")} tex {s.Tex0.TextureId}/{s.Tex1.TextureId}{(s.Tex0.FramebufferAddress != 0 ? $" fb {s.Tex0.FramebufferAddress:X6}" : "")} prim {s.PrimColor} sc {s.Scissor}");
             if (c.VertexCount > 0)
             {
                 var v = Vertices[c.FirstVertex];

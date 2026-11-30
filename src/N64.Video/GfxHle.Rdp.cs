@@ -21,6 +21,27 @@ public sealed partial class GfxHle
     private readonly Dictionary<ulong, DecodedTexture> _textureCache = [];
     private readonly Dictionary<ulong, int> _frameTextureIds = [];
 
+    /// <summary>Colour images ever drawn into (address -> width, size); texture loads from them are framebuffer reads.</summary>
+    private readonly Dictionary<uint, (int Width, int Size)> _framebuffers = [];
+    /// <summary>Source addresses of S2DEX background draws this frame (diagnostics).</summary>
+    public readonly List<uint> BgSources = [];
+    public IReadOnlyDictionary<uint, (int Width, int Size)> KnownFramebuffers => _framebuffers;
+
+    private void MarkLoad(ref Tile tile)
+    {
+        tile.FbAddress = 0;
+        foreach (var (addr, (w, siz)) in _framebuffers)
+        {
+            int bpp = siz == 3 ? 4 : 2;
+            uint end = addr + (uint)(w * 240 * bpp);
+            if (_timgAddr < addr || _timgAddr >= end) continue;
+            int idx = (int)(_timgAddr - addr) / bpp;
+            tile.FbAddress = addr; tile.FbWidth = w;
+            tile.FbOriginX = idx % w; tile.FbOriginY = idx / w;
+            return;
+        }
+    }
+
     public int CycleType => (int)((_state.OtherModeH >> 20) & 3);
 
     private void ResetRdpTaskState()
@@ -89,6 +110,7 @@ public sealed partial class GfxHle
                 int sh = (int)((w1 >> 12) & 0xFFF), dxt = (int)(w1 & 0xFFF);
                 Tmem.LoadBlock(_ram, _timgAddr, _timgWidth, _timgSize, _tiles[t], sl, tl, sh, dxt);
                 ref var tile = ref _tiles[t];
+                MarkLoad(ref tile);
                 tile.Sl = sl << 2; tile.Tl = tl << 2; tile.Sh = sh << 2; tile.Th = tl << 2;
                 break;
             }
@@ -99,6 +121,7 @@ public sealed partial class GfxHle
                 int sh = (int)((w1 >> 12) & 0xFFF), th = (int)(w1 & 0xFFF);
                 Tmem.LoadTile(_ram, _timgAddr, _timgWidth, _timgSize, _tiles[t], sl >> 2, tl >> 2, sh >> 2, th >> 2);
                 ref var tile = ref _tiles[t];
+                MarkLoad(ref tile);
                 tile.Sl = sl; tile.Tl = tl; tile.Sh = sh; tile.Th = th;
                 break;
             }
@@ -157,6 +180,9 @@ public sealed partial class GfxHle
     private void BeginTriangles()
     {
         if (_target < 0) SelectTargetDefault();
+        // Anything drawn as colour makes this image a framebuffer, even the z-buffer's memory (MM saves its
+        // pause background there); later texture/background reads from it then sample the GPU copy.
+        _framebuffers[_cimgAddr] = (_cimgWidth, _cimgSize);
         BindTextures();
         _state.GeometryMode = _geometryMode;
         _state.Fog = new Vector2(_fogMul, _fogOff);
@@ -206,6 +232,18 @@ public sealed partial class GfxHle
     private TextureBinding Bind(int tileIndex)
     {
         ref var tile = ref _tiles[tileIndex];
+        if (tile.FbAddress != 0)
+        {
+            // Texture read from a framebuffer: the renderer samples a snapshot of that GPU target. Texture
+            // coordinates are absolute in the loaded image, so the origin offset maps them into the framebuffer.
+            return new TextureBinding
+            {
+                TextureId = -1, FramebufferAddress = tile.FbAddress, FramebufferWidth = tile.FbWidth,
+                Width = tile.FbWidth, Height = 240, Sl = -tile.FbOriginX, Tl = -tile.FbOriginY,
+                ClampS = 1, ClampT = 1, ShiftScaleS = ShiftScale(tile.ShiftS), ShiftScaleT = ShiftScale(tile.ShiftT),
+                ClampMaxS = tile.FbWidth - 1, ClampMaxT = 239,
+            };
+        }
         int sizeW = ((tile.Sh - tile.Sl) >> 2) + 1, sizeH = ((tile.Th - tile.Tl) >> 2) + 1;
         if (sizeW <= 0) sizeW = 1;
         if (sizeH <= 0) sizeH = 1;
@@ -254,19 +292,34 @@ public sealed partial class GfxHle
         int w = (int)imageW, h = (int)imageH;
         if (w <= 0 || h <= 0 || w > 1024 || h > 1024) return;
 
-        var tex = DecodeRdramImage(ptr, w, h, fmt, siz, pal);
-        if (!_frameTextureIds.TryGetValue(tex.Hash, out int id))
+        TextureBinding binding;
+        if (_framebuffers.TryGetValue(ptr, out var fbInfo) && fbInfo.Width == w)
         {
-            Frame.Textures.Add(tex);
-            id = Frame.Textures.Count - 1;
-            _frameTextureIds[tex.Hash] = id;
+            // The background image is a framebuffer the game drew earlier (pause-screen capture): sample the GPU copy.
+            binding = new TextureBinding
+            {
+                TextureId = -1, FramebufferAddress = ptr, FramebufferWidth = w, Width = w, Height = Math.Min(h, 240),
+                ClampS = 1, ClampT = 1, ShiftScaleS = 1, ShiftScaleT = 1, ClampMaxS = w - 1, ClampMaxT = Math.Min(h, 240) - 1,
+            };
         }
-        var binding = new TextureBinding
+        else
         {
-            TextureId = id, Width = w, Height = h, ClampS = 1, ClampT = 1, ShiftScaleS = 1, ShiftScaleT = 1,
-            ClampMaxS = w - 1, ClampMaxT = h - 1,
-        };
+            var tex = DecodeRdramImage(ptr, w, h, fmt, siz, pal);
+            if (!_frameTextureIds.TryGetValue(tex.Hash, out int id))
+            {
+                Frame.Textures.Add(tex);
+                id = Frame.Textures.Count - 1;
+                _frameTextureIds[tex.Hash] = id;
+            }
+            binding = new TextureBinding
+            {
+                TextureId = id, Width = w, Height = h, ClampS = 1, ClampT = 1, ShiftScaleS = 1, ShiftScaleT = 1,
+                ClampMaxS = w - 1, ClampMaxT = h - 1,
+            };
+        }
+        BgSources.Add(ptr);
         if (_target < 0) SelectTargetDefault();
+        _framebuffers[_cimgAddr] = (_cimgWidth, _cimgSize);
         float x0 = frameX, y0 = frameY, x1 = frameX + frameW, y1 = frameY + frameH;
         float s0 = imageX, t0 = imageY, s1 = imageX + frameW * scaleW, t1 = imageY + frameH * scaleH;
         uint saveGeo = _geometryMode;

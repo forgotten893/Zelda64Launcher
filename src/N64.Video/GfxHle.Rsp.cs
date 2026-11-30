@@ -70,6 +70,7 @@ public sealed partial class GfxHle
         // Matrix 0 is the identity pair used for screen-space geometry.
         Frame.Matrices.Add(new MatrixPair { ModelView = Matrix4x4.Identity, Projection = Matrix4x4.Identity, Key = ulong.MaxValue });
         ResetTaskState();
+        BgSources.Clear();
 
         Span<uint> stack = stackalloc uint[32];
         int sp = 0;

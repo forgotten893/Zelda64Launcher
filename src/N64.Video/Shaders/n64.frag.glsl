@@ -44,12 +44,19 @@ vec4 fetchTile(sampler2D t, vec4 a, vec4 b, ivec4 c, ivec2 i) {
     int tt = wrapCoord(i.y, c.y, clampT, mirT, b.y);
     s = clamp(s, 0, int(b.z) - 1);
     tt = clamp(tt, 0, int(b.w) - 1);
-    return texelFetch(t, ivec2(s, tt), 0);
+    // c.w: 1 for decoded textures; the upscale factor when sampling a framebuffer snapshot.
+    int sc = max(c.w, 1);
+    return texelFetch(t, ivec2(s, tt) * sc + ivec2(sc / 2), 0);
 }
 
 vec4 sampleTile(sampler2D t, vec4 a, vec4 b, ivec4 c, vec2 st, bool bilinear) {
     if (c.w == 0) return vec4(0.0);
     vec2 p = st * a.zw - a.xy;
+    if (c.w > 1) {
+        // Framebuffer snapshot (upscaled by c.w): sample at full resolution, not per N64 texel.
+        vec2 q = clamp(p, vec2(0.0), vec2(b.z, b.w) - 1.0 / float(c.w));
+        return texelFetch(t, ivec2(q * float(c.w)), 0);
+    }
     if (!bilinear) return fetchTile(t, a, b, c, ivec2(floor(p)));
     p -= 0.5;
     ivec2 i = ivec2(floor(p));

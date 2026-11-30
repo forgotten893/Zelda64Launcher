@@ -142,7 +142,31 @@ public static class GamePlayer
             audioSamples += n;
             audioOut.Queue(audioTmp.AsSpan(0, n));
         };
-        gfx.FrameRecorded += f => interp.Push(f, machine.Fields);
+        // Frames replaced by a newer one before they were drawn still get drawn (offscreen), in order.
+        var pendingFrames = new List<DrawFrame>();
+        long lastDrawnTask = -1;
+        gfx.FrameRecorded += f =>
+        {
+            if (interp.Current is { } prev && prev.TaskNumber != lastDrawnTask && pendingFrames.Count < 8)
+            {
+                var copy = new DrawFrame();
+                copy.CopyFrom(prev);
+                pendingFrames.Add(copy);
+            }
+            interp.Push(f, machine.Fields);
+        };
+        // ZELDA64_DUMP_TASKS=first-last: write the draw list of those graphics tasks (debugging).
+        if (Environment.GetEnvironmentVariable("ZELDA64_DUMP_TASKS") is { } dumpSpec && dumpSpec.Split('-') is [var d0, var d1])
+        {
+            long first = long.Parse(d0), last = long.Parse(d1);
+            string dumpDir = opt.CaptureDir ?? AppPaths.Captures;
+            gfx.FrameRecorded += f =>
+            {
+                if (f.TaskNumber < first || f.TaskNumber > last) return;
+                File.WriteAllText(Path.Combine(dumpDir, $"task{f.TaskNumber}.txt"),
+                    $"bg sources [{string.Join(",", gfx.BgSources.Select(a => a.ToString("X6")))}]\n" + f.Dump(2000));
+            };
+        }
         machine.Controllers[0].RumbleChanged += on =>
         {
             if (settings.Rumble) input.Primary?.Rumble(on ? 0.6f : 0, on ? 0.6f : 0, on ? 2000u : 0);
@@ -179,6 +203,11 @@ public static class GamePlayer
         using var sheet = sheetEvery > 0 ? new ContactSheet(captureDir, game.Id + (hackId != null ? "-" + hackId : "")) : null;
         var cpuTime = new Stopwatch();
         double lastHeartbeat = 0;
+        long lastWriteBack = -1;
+        // Experimental: copy rendered framebuffers back into RDRAM for game code that reads them on the CPU.
+        // Off by default: it stalls the GPU once per game frame and nothing tested needs it (the RDP-side
+        // reads are served from GPU snapshots).
+        bool writeBack = Environment.GetEnvironmentVariable("ZELDA64_FB_WRITEBACK") == "1";
         ushort lastButtons = 0; bool lastAim = false;
         foreach (var gp in input.Gamepads) Log.Info($"Controller: {gp.Info}");
         input.Connected += gp => Log.Info($"Controller connected: {gp.Info}");
@@ -288,9 +317,12 @@ public static class GamePlayer
             var vf = vk.BeginFrame();
             if (vf != null)
             {
+                foreach (var pf in pendingFrames) renderer.RenderOffscreen(pf, vf.Extent.Height);
+                pendingFrames.Clear();
                 var frame = interp.Current;
                 if (frame != null)
                 {
+                    lastDrawnTask = frame.TaskNumber;
                     var mats = interpolate ? interp.Matrices(machine.Fields, fieldPhase) : interp.CurrentMatrices;
                     renderer.Render(vf, frame, mats, interpolate ? interp.States() : default);
                     renderer.Present(vf, machine.ViOrigin, (int)machine.ViWidth, latest: frame);
@@ -311,9 +343,16 @@ public static class GamePlayer
                     long f = captures.Dequeue();
                     string capName = Path.Combine(captureDir, $"{game.Id}{(hackId != null ? "-" + hackId : "")}-field{f}");
                     vk.RequestCapture(capName + ".png");
-                    if (interp.Current != null) File.WriteAllText(capName + ".txt", $"VI origin {machine.ViOrigin:X6} width {machine.ViWidth} fmt {machine.ViFormat}\n" + interp.Current.Dump());
+                    if (interp.Current != null) File.WriteAllText(capName + ".txt", $"VI origin {machine.ViOrigin:X6} width {machine.ViWidth} fmt {machine.ViFormat}\n" +
+                        $"bg sources [{string.Join(",", gfx.BgSources.Select(a => a.ToString("X6")))}] framebuffers [{string.Join(",", gfx.KnownFramebuffers.Select(kv => $"{kv.Key:X6}:{kv.Value.Width}"))}]\n" + interp.Current.Dump());
                 }
                 vk.EndFrame(vf);
+                // Once per game frame, after it was drawn exactly (not an in-between frame): framebuffers back to RDRAM.
+                if (writeBack && interp.Current is { } done && done.TaskNumber != lastWriteBack && (!interpolate || !interp.LastWasInBetween))
+                {
+                    renderer.WriteBack(done, machine.Rdram);
+                    lastWriteBack = done.TaskNumber;
+                }
             }
             }
 

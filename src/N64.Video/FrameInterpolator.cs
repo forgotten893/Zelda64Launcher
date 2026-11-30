@@ -30,6 +30,8 @@ public sealed class FrameInterpolator
     public int Interval => _interval;
     public bool LastWasCut => _cameraCut;
     public int MatchedCount { get; private set; }
+    /// <summary>The last matrices returned were blended (an in-between frame), not the game frame itself.</summary>
+    public bool LastWasInBetween => _lastInterpolated;
     /// <summary>Statistics since start: frames pushed, matrices seen / matched, camera cuts.</summary>
     public long FramesPushed, PairsSeen, PairsMatched, Cuts;
 
