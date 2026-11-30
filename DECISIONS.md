@@ -54,6 +54,7 @@ Interview answers referred to as Q1-Q11 (round 1), R1-R6 (round 2), S1-S3 (round
 
 | G19 | Scrolling-texture blending only pairs a draw with the same texture (same TMEM content hash) in the previous frame. | Room pieces share a matrix and combiner, so they are paired by draw order; when the game culls a different set while the camera turns, a piece was paired with another piece's tile origin and its texture slid for one in-between frame (OoT Link's house in the C-Up camera: owner report "background flickers"). |
 | G20 | Camera blending interpolates the camera itself (inverse view: eye position + orientation), and display-list culling (G_CULLDL) gets a 1.5x margin while interpolation is on. | In-between frames look partly toward where the camera was; pieces culled against the real camera left a hole at the screen edge (the room's backdrop showed as a green column for one frame). Found by skipping draw calls one range at a time (`ZELDA64_SKIP_CALLS`). |
+| G21 | Alpha-as-coverage (ALPHA_CVG_SEL) only drops a pixel when its coverage, alpha x 8 in 3 bits, is zero (alpha < 1/8); partially covered pixels are drawn. | The 50% cut-off punched holes through MM's scenery and models (tree stumps, log walls and trees in the Lost Woods showed the background through patches; owner report "models are kind of see-through"); 16-21% of the pixels of those frames changed. OoT frames are unchanged apart from a few pixels. |
 ## Audio
 
 | # | Decision | Reason |

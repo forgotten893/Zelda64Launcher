@@ -24,7 +24,7 @@ layout(location = 0) out vec4 outColor;
 // blend flags (flags.y)
 const uint BF_FOG_CYCLE = 1u;      // first blender cycle mixes fog color by shade alpha
 const uint BF_ALPHA_COMPARE = 2u;  // discard below blend color alpha
-const uint BF_CVG_CUTOUT = 4u;     // alpha-as-coverage: discard below 0.5
+const uint BF_CVG_CUTOUT = 4u;     // alpha-as-coverage: discard when coverage (alpha * 8, 3 bits) is zero
 const uint BF_FILL = 8u;           // fill mode: output fill color
 const uint BF_COPY = 16u;          // copy mode: output texel 0
 
@@ -153,7 +153,7 @@ void main() {
         color = s.flags.z == 1u ? combineCycle(s.combineModes.x, s.combineModes.y, 1, c0, t0, t1, s, shade) : c0;
     }
     if ((blendFlags & BF_ALPHA_COMPARE) != 0u && color.a < max(s.blendColor.a, 1.0 / 255.0)) discard;
-    if ((blendFlags & BF_CVG_CUTOUT) != 0u && color.a < 0.5) discard;
+    if ((blendFlags & BF_CVG_CUTOUT) != 0u && color.a < 0.125) discard;
     if ((blendFlags & BF_FOG_CYCLE) != 0u) color.rgb = mix(color.rgb, s.fogColor.rgb, shade.a);
     outColor = color;
 }
