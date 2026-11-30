@@ -33,6 +33,7 @@ public sealed class InGameMenu : IDisposable
                 d => { _settings.FrameRate = (FrameRateMode)(((int)_settings.FrameRate + (d == 0 ? 1 : d) + 4) % 4); return Command.VideoChanged; }),
             new("Frame interpolation", () => _settings.Interpolation ? "On" : "Off", _ => { _settings.Interpolation = !_settings.Interpolation; return Command.VideoChanged; }),
             new("Widescreen", () => _settings.Widescreen ? "On" : "Off", _ => { _settings.Widescreen = !_settings.Widescreen; return Command.VideoChanged; }),
+            new("HUD (widescreen)", () => _settings.HudAtEdges ? "Edges" : "Centre", _ => { _settings.HudAtEdges = !_settings.HudAtEdges; return Command.VideoChanged; }),
             new("Gyro aiming", () => _settings.GyroAim ? "On" : "Off", _ => { _settings.GyroAim = !_settings.GyroAim; return Command.VideoChanged; }),
             new("Save state", () => null, _ => Command.SaveState),
             new("Load state", () => null, _ => Command.LoadState),

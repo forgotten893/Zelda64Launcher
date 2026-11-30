@@ -401,6 +401,7 @@ public sealed unsafe class N64Renderer : IDisposable
             if (st.Tex1.FramebufferAddress != 0) { int p = PadFor(st.Tex1.FramebufferWidth); gs[i].T1a.X -= p; gs[i].T1b.Z += 2 * p; }
         }
         ExtendFullWidthRects(frame, new Span<GpuVertex>(slot.VerticesPtr, verts.Length), stateOverride);
+        ComputeHudShifts(frame, new Span<GpuVertex>(slot.VerticesPtr, verts.Length), matrices);
         foreach (var call in frame.Calls)
             if (call.Kind == DrawKind.FillRect) { gs[call.StateIndex].BlendFlags |= BfFill; gs[call.StateIndex].Fill = frame.Vertices.Count > call.FirstVertex ? frame.Vertices[call.FirstVertex].Color : gs[call.StateIndex].Fill; }
 
@@ -476,6 +477,8 @@ public sealed unsafe class N64Renderer : IDisposable
             if (scis.Z <= scis.X || scis.W <= scis.Y) scis = new Vector4(0, 0, target.Width, target.Height);
             // Widescreen: a scissor spanning the whole 4:3 width opens up to the padded width.
             if (target.Pad > 0 && scis.X <= 0 && scis.Z >= target.Width) { scis.X = -target.Pad; scis.Z = target.Width + target.Pad; }
+            float hudShift = callIndex < _hudShift.Count ? _hudShift[callIndex] : 0;
+            if (hudShift != 0 && !(scis.X <= -target.Pad && scis.Z >= target.Width + target.Pad)) { scis.X += hudShift; scis.Z += hudShift; }
             scis.X += target.Pad; scis.Z += target.Pad;
             int fw = target.FullWidth * sc;
             int sx = Math.Clamp((int)(scis.X * sc), 0, fw), sy = Math.Clamp((int)(scis.Y * sc), 0, target.Height * sc);
@@ -487,7 +490,7 @@ public sealed unsafe class N64Renderer : IDisposable
             if (!set1Cache.TryGetValue(key, out var set1)) set1Cache[key] = set1 = TextureSet(slot, v0, v1);
             _vk.CmdBindDescriptorSets(cmd, PipelineBindPoint.Graphics, _layout, 1, 1, &set1, 0, null);
             ((uint*)pushData)[0] = (uint)call.StateIndex;
-            pushData[1] = target.Pad;
+            pushData[1] = target.Pad + hudShift;
             pushData[2] = target.FullWidth; pushData[3] = target.Height;
             _vk.CmdPushConstants(cmd, _layout, ShaderStageFlags.VertexBit | ShaderStageFlags.FragmentBit, 0, 16, pushData);
             _vk.CmdDraw(cmd, (uint)call.VertexCount, 1, (uint)call.FirstVertex, 0);
@@ -530,20 +533,111 @@ public sealed unsafe class N64Renderer : IDisposable
                 if (v.Position.X < minX) { minX = v.Position.X; sAtMin = v.St.X; }
                 if (v.Position.X > maxX) { maxX = v.Position.X; sAtMax = v.St.X; }
             }
-            if (minX > 0.5f || maxX < info.Width - 0.5f || maxX - minX < 1) continue;
+            if (minX > 1.5f || maxX < info.Width - 2f || maxX - minX < 1) continue;
             // A full-screen picture (pre-rendered room): it stays 4:3, and the sides are blanked after it so
             // geometry the game drew before it (normally hidden behind the picture) doesn't show there.
             if (textured) { _blankSidesAfter.Add(ci); continue; }
             float dsdx = (sAtMax - sAtMin) / (maxX - minX);
+            float grow = info.Width - maxX; // a 0..319 fill also covers the last column
             foreach (ref var v in span)
             {
-                if (v.Position.X <= minX + 0.01f) { v.Position.X -= pad; v.St.X -= pad * dsdx; }
-                else if (v.Position.X >= maxX - 0.01f) { v.Position.X += pad; v.St.X += pad * dsdx; }
+                if (v.Position.X <= minX + 0.01f) { v.Position.X -= pad + minX; v.St.X -= (pad + minX) * dsdx; }
+                else if (v.Position.X >= maxX - 0.01f) { v.Position.X += pad + grow; v.St.X += (pad + grow) * dsdx; }
             }
         }
     }
 
     private readonly HashSet<int> _blankSidesAfter = [];
+
+    /// <summary>Widescreen HUD at the screen edges (true) or in the centre 4:3 area (false). The player turns it
+    /// off outside gameplay (title and file-select screens are laid out across the whole screen).</summary>
+    public bool HudAtEdges { get; set; }
+
+    private readonly List<float> _hudShift = [];
+
+    /// <summary>Widescreen with the HUD at the edges: 2D draws (screen-space rectangles and orthographic 3D such as
+    /// the beating heart) on the left half of the 4:3 image move left by the padding, those on the right half
+    /// move right. Draws spanning the middle stay, and so does everything drawn inside such a centred panel
+    /// afterwards (a text box and its letters, the MM clock and its digits). Full-screen draws are not HUD.</summary>
+    private void ComputeHudShifts(DrawFrame frame, Span<GpuVertex> gv, ReadOnlySpan<MatrixPair> matrices)
+    {
+        _hudShift.Clear();
+        for (int i = 0; i < frame.Calls.Count; i++) _hudShift.Add(0);
+        if (!HudAtEdges || WideAspect <= 4f / 3f + 0.01f) return;
+        var panels = new List<Vector4>();
+        // The world camera: the perspective projection most draws use. Small perspective draws with another
+        // projection in the top button row are HUD too (the A button and its label are a flipping 3D quad).
+        var projCounts = new Dictionary<Matrix4x4, int>();
+        Matrix4x4 worldProj = default; int worldCount = 0;
+        int menuDraws = 0;
+        foreach (var call in frame.Calls)
+        {
+            if (call.VertexCount == 0 || call.FirstVertex >= gv.Length) continue;
+            uint mi = gv[call.FirstVertex].Matrix;
+            if (mi == 0 || mi >= matrices.Length || MathF.Abs(matrices[(int)mi].Projection.M34) <= 1e-6f) continue;
+            var pr = matrices[(int)mi].Projection;
+            int n = projCounts.GetValueOrDefault(pr) + 1;
+            projCounts[pr] = n;
+            if (n > worldCount) { worldCount = n; worldProj = pr; }
+        }
+        // The pause screen shows a saved picture of the scene (a full-screen draw from a framebuffer) behind its
+        // pages; its top-row buttons sit around the middle and would be pulled apart, so the HUD stays centred
+        // while it is open. Gameplay frames do not draw framebuffers full-screen.
+        foreach (var call in frame.Calls)
+        {
+            if (call.Kind == DrawKind.ClearDepth || call.VertexCount < 3) continue;
+            var st = frame.States[call.StateIndex];
+            if (st.Tex0.FramebufferAddress == 0 && st.Tex1.FramebufferAddress == 0) continue;
+            var span = gv.Slice(call.FirstVertex, call.VertexCount);
+            if ((span[0].Flags & 1) == 0) continue;
+            float lo = float.MaxValue, hi = float.MinValue;
+            foreach (ref readonly var v in span) { lo = MathF.Min(lo, v.Position.X); hi = MathF.Max(hi, v.Position.X); }
+            if (hi - lo >= frame.Targets[call.Target].Width - 24) menuDraws++;
+        }
+        if (menuDraws > 0) return;
+        for (int ci = 0; ci < frame.Calls.Count; ci++)
+        {
+            var call = frame.Calls[ci];
+            if (call.Kind == DrawKind.ClearDepth || call.VertexCount < 3) continue;
+            var info = frame.Targets[call.Target];
+            int pad = PadFor(info.Width);
+            if (pad == 0) continue;
+            var span = gv.Slice(call.FirstVertex, call.VertexCount);
+            float minX = float.MaxValue, maxX = float.MinValue, minY = float.MaxValue, maxY = float.MinValue;
+            bool hud = true, perspectiveHud = false;
+            foreach (ref readonly var v in span)
+            {
+                float sx, sy;
+                if ((v.Flags & 1) != 0) { sx = v.Position.X; sy = v.Position.Y; }
+                else
+                {
+                    if (v.Matrix == 0 || v.Matrix >= matrices.Length) { hud = false; break; }
+                    var m = matrices[(int)v.Matrix];
+                    if (MathF.Abs(m.Projection.M34) > 1e-6f)
+                    {
+                        if (m.Projection == worldProj) { hud = false; break; } // the 3D world
+                        perspectiveHud = true;
+                    }
+                    var clip = Vector4.Transform(Vector4.Transform(new Vector4(v.Position, 1), m.ModelView), m.Projection);
+                    float w = MathF.Abs(clip.W) > 1e-6f ? clip.W : 1;
+                    sx = clip.X / w * m.VpScale.X + m.VpTrans.X;
+                    sy = m.VpTrans.Y - clip.Y / w * m.VpScale.Y;
+                }
+                minX = MathF.Min(minX, sx); maxX = MathF.Max(maxX, sx); minY = MathF.Min(minY, sy); maxY = MathF.Max(maxY, sy);
+            }
+            if (!hud || minX > maxX) continue;
+            if (perspectiveHud && (maxY > 70 || maxX - minX > 100)) continue; // 3D menus (pause panels) are not HUD
+            float mid = info.Width / 2f;
+            if (maxX - minX >= info.Width - 24) continue; // full-screen: fades, backgrounds, letterbox bars
+            bool inPanel = false;
+            foreach (var p in panels)
+                if (minX >= p.X - 2 && maxX <= p.Z + 2 && minY >= p.Y - 16 && maxY <= p.W + 16) { inPanel = true; break; }
+            if (inPanel) continue;
+            if (minX < mid - 8 && maxX > mid + 8) { panels.Add(new Vector4(minX, minY, maxX, maxY)); continue; }
+            if (maxX <= mid + 8) _hudShift[ci] = -pad;
+            else if (minX >= mid - 8) _hudShift[ci] = pad;
+        }
+    }
     // ZELDA64_SKIP_CALLS=first-last: don't draw those calls (bisecting rendering glitches).
     private static readonly (int, int) DebugSkip = Environment.GetEnvironmentVariable("ZELDA64_SKIP_CALLS") is { } sk && sk.Split('-') is [var s0, var s1] ? (int.Parse(s0), int.Parse(s1)) : (-1, -2);
     private static int DebugSkipFrom => DebugSkip.Item1;

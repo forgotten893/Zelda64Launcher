@@ -33,6 +33,8 @@ public sealed class Settings
     public bool Interpolation { get; set; } = true;
     /// <summary>Extend the 3D view to the window's aspect ratio (HUD stays 4:3 in the centre).</summary>
     public bool Widescreen { get; set; }
+    /// <summary>Widescreen: HUD at the screen edges (true) or in the centre 4:3 area (false).</summary>
+    public bool HudAtEdges { get; set; } = true;
     public int ResolutionScale { get; set; }
     public bool Fullscreen { get; set; }
     public bool Rumble { get; set; } = true;

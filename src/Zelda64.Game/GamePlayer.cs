@@ -18,6 +18,8 @@ public sealed class PlayerOptions
     public bool? Fullscreen;
     /// <summary>Test switch: widescreen on (not saved) in a 16:9 window.</summary>
     public bool Widescreen;
+    /// <summary>Test switch: widescreen HUD at the edges (true) or centre (false), not saved.</summary>
+    public bool? HudAtEdges;
     /// <summary>Test switch: once the player has control, transition to this entrance (OoT entrance index).</summary>
     public int? Warp;
     /// <summary>Test switch: frame interpolation forced on/off for this run (not saved).</summary>
@@ -56,6 +58,7 @@ public sealed class PlayerOptions
                 case "--windowed": o.Fullscreen = false; break;
                 case "--benchmark": o.Benchmark = true; break;
                 case "--widescreen": o.Widescreen = true; break;
+                case "--hud": o.HudAtEdges = Next() is "edges" or "sides"; break;
                 case "--warp": o.Warp = Convert.ToInt32(Next(), 16); break;
                 case "--interpolation": o.Interpolation = Next() is "on" or "1" or "true"; break;
                 case "--sheet-every": o.SheetEvery = int.Parse(Next()); break;
@@ -123,6 +126,7 @@ public static class GamePlayer
         Log.Info($"Save: {savePath}{(save != null ? "" : " (new)")}");
 
         if (opt.Widescreen) settings.Widescreen = true;
+        if (opt.HudAtEdges is { } hudEdges) settings.HudAtEdges = hudEdges;
         if (opt.Interpolation is { } forceInterp) settings.Interpolation = forceInterp;
         using var window = new GameWindow($"{game.ShortName}{(hackId != null ? $" - {hackId}" : "")}", opt.Widescreen ? 1706 : 1280, 960,
             opt.Fullscreen ?? settings.Fullscreen);
@@ -348,6 +352,8 @@ public static class GamePlayer
                 renderer.WideAspect = settings.Widescreen ? (float)vf.Extent.Width / Math.Max(1, vf.Extent.Height) : 0;
                 gfx.WideClipX = renderer.PadFor(320) > 0 ? Math.Min(renderer.WideAspect, 32f / 9f) * 0.75f : 1;
                 gfx.CullMargin = interpolate ? 1.5f : 1f;
+                // HUD at the edges only in gameplay (incl. the pause screen); menus span the whole screen.
+                renderer.HudAtEdges = settings.HudAtEdges && hooks.InGameplay && hooks.GameMode == 0;
                 hooks.WideFactor = renderer.PadFor(320) > 0 && !noWideCull ? Math.Min(renderer.WideAspect, 32f / 9f) * 0.75f : 1f;
                 foreach (var pf in pendingFrames) renderer.RenderOffscreen(pf, vf.Extent.Height);
                 pendingFrames.Clear();

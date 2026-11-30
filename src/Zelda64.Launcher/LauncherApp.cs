@@ -213,7 +213,7 @@ internal static class SettingsReload
     public static void Reload(this Settings s, LauncherApp app)
     {
         var fresh = Settings.Load();
-        s.VSync = fresh.VSync; s.FrameRate = fresh.FrameRate; s.Interpolation = fresh.Interpolation; s.Widescreen = fresh.Widescreen;
+        s.VSync = fresh.VSync; s.FrameRate = fresh.FrameRate; s.Interpolation = fresh.Interpolation; s.Widescreen = fresh.Widescreen; s.HudAtEdges = fresh.HudAtEdges;
         s.ResolutionScale = fresh.ResolutionScale; s.Rumble = fresh.Rumble; s.GyroAim = fresh.GyroAim;
         s.GyroSensitivity = fresh.GyroSensitivity; s.InvertGyroY = fresh.InvertGyroY;
         app.ApplyVideoSettings();
