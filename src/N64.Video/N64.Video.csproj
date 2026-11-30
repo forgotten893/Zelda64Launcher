@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>N64.Video</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\N64\N64.csproj" />
+    <ProjectReference Include="..\Zelda64.Platform\Zelda64.Platform.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <RootNamespace>Zelda64.Launcher</RootNamespace>
+    <OutDir>$(ProgramOutDir)</OutDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Zelda64.Rom\Zelda64.Rom.csproj" />
+    <ProjectReference Include="..\Zelda64.Platform\Zelda64.Platform.csproj" />
+    <ProjectReference Include="..\Zelda64.Game\Zelda64.Game.csproj" />
+    <ProjectReference Include="..\MajorasMask\MajorasMask.csproj" />
+    <ProjectReference Include="..\OcarinaOfTime\OcarinaOfTime.csproj" />
+    <ProjectReference Include="..\Zelda64.Headless\Zelda64.Headless.csproj" />
+  </ItemGroup>
+</Project>

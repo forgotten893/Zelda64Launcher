@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>N64</RootNamespace>
+  </PropertyGroup>
+
+</Project>

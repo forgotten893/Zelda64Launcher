@@ -1,0 +1,38 @@
+# Build output
+bin/
+obj/
+publish/
+out/
+.vs/
+*.user
+TestResults/
+
+# Never commit ROMs, patches, or anything derived from them
+*.z64
+*.n64
+*.v64
+*.rom
+*.bps
+*.ips
+*.xdelta
+*.ppf
+*.sav
+*.sra
+*.fla
+*.eep
+roms/
+mods/
+saves/
+userdata/
+captures/
+
+# Local config with ROM paths, personal files
+local.json
+Instructions.txt
+Interview*.xlsx
+
+# Scratch work
+scratch/
+
+# Program output (all executables)
+build/

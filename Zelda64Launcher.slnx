@@ -1,0 +1,17 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Zelda64.Rom/Zelda64.Rom.csproj" />
+    <Project Path="src/N64/N64.csproj" />
+    <Project Path="src/N64.Video/N64.Video.csproj" />
+    <Project Path="src/Zelda64.Platform/Zelda64.Platform.csproj" />
+    <Project Path="src/Zelda64.Game/Zelda64.Game.csproj" />
+    <Project Path="src/Zelda64.Launcher/Zelda64.Launcher.csproj" />
+    <Project Path="src/MajorasMask/MajorasMask.csproj" />
+    <Project Path="src/OcarinaOfTime/OcarinaOfTime.csproj" />
+    <Project Path="src/Zelda64.Headless/Zelda64.Headless.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/N64.Tests/N64.Tests.csproj" />
+    <Project Path="tests/Zelda64.Rom.Tests/Zelda64.Rom.Tests.csproj" />
+  </Folder>
+</Solution>
