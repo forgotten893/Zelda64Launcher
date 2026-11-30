@@ -290,9 +290,11 @@ public sealed unsafe class VulkanContext : IDisposable
         var modes = new PresentModeKHR[n];
         fixed (PresentModeKHR* p = modes) KhrSurface.GetPhysicalDeviceSurfacePresentModes(PhysicalDevice, Surface, &n, p);
         SupportedPresentModes = modes;
+        // V-Sync off = IMMEDIATE (what G-Sync/FreeSync setups expect: the driver or the display syncs); MAILBOX only
+        // where immediate isn't offered.
         var mode = _vsync ? PresentModeKHR.FifoKhr
-            : modes.Contains(PresentModeKHR.MailboxKhr) ? PresentModeKHR.MailboxKhr
-            : modes.Contains(PresentModeKHR.ImmediateKhr) ? PresentModeKHR.ImmediateKhr : PresentModeKHR.FifoKhr;
+            : modes.Contains(PresentModeKHR.ImmediateKhr) ? PresentModeKHR.ImmediateKhr
+            : modes.Contains(PresentModeKHR.MailboxKhr) ? PresentModeKHR.MailboxKhr : PresentModeKHR.FifoKhr;
         Extent2D extent;
         if (caps.CurrentExtent.Width != uint.MaxValue) extent = caps.CurrentExtent;
         else

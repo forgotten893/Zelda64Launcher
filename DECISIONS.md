@@ -38,11 +38,16 @@ Interview answers referred to as Q1-Q11 (round 1), R1-R6 (round 2), S1-S3 (round
 | G6 | OoT's JPEG task (pre-rendered rooms) is done in C# (dequantise, IDCT, YCbCr to RGBA5551); S2DEX BG_COPY / BG_1CYC are drawn from RDRAM. Microcode switches (G_LOAD_UCODE) are tracked; other S2DEX object commands are skipped for now. | Link's house and other interiors are a JPEG background plus invisible depth geometry. |
 | G7 | Interpolation matching: explicit game tags when present, otherwise the RDRAM address of the first vertex batch drawn with a matrix plus its occurrence index; models whose occurrence count changes between frames (effects spawning) are not interpolated; translations jumping more than 600 units snap; a big change of the main projection counts as a camera cut. Unmatched geometry still follows the interpolated camera. | Works without game patches for most geometry and degrades gracefully for new actors/effects in romhacks. Game-specific tags are added on top. |
 
+| G8 | Camera interpolation blends the view (rotation slerp, position lerp) and the perspective separately when the game loads them as two matrices; camera cuts = eye moved > 300 units or view turned > ~35° in one game frame. | Blending the combined matrix sheared near geometry during fast camera moves. |
+| G9 | Fog is computed per pixel from interpolated clip z/w instead of per vertex. | Vertices behind the camera forced full fog across ground triangles near the camera (OoT intro looked washed out). |
+| G10 | Scrolling textures: each textured 3D draw is paired with its counterpart in the previous frame (model key + combiner + order) and the tile origin is blended, wrapping at the mask period; jumps over 32 texels snap. | Water/lava/cloud scrolls otherwise step at 20 FPS. |
+| G11 | 60 FPS output is exact (measured 60.0); with V-Sync on at the display's own refresh rate the frame pacer doesn't sleep, V-Sync paces. At the 120 FPS setting the owner's PC shows ~113-115: their NVIDIA driver caps frames at 116 for G-Sync (owner confirmed), so that is the expected ceiling there. | Measured; 120 is an optional higher target. |
+
 ## Audio
 
 | # | Decision | Reason |
 |---|----------|--------|
-| A1 | Audio tasks complete without producing sound for now (deferred). | Not part of the playable-demo definition; the envelope mixer / resampler of the Zelda audio microcode is a sizeable job, scheduled after the demo requirements. |
+| A1 | Audio: the NEAD alist (ADPCM, resample, envelope mixer, mix, interleave, filter, S8 decode) is done in C# with its own DMEM; resampling uses Catmull-Rom instead of the microcode's coefficient table; the reverb filter is a plain 8-tap FIR. AI buffers go to an SDL audio stream (it resamples 32 kHz to the device). | Measured: OoT title music produces signal (peaks ~23k), 32006 Hz, no underruns. Exactness vs. hardware not verified by ear. |
 
 ## Launcher and romhacks
 
@@ -52,3 +57,12 @@ Interview answers referred to as Q1-Q11 (round 1), R1-R6 (round 2), S1-S3 (round
 | L2 | A romhack is a .bps in mods/&lt;game&gt;/ (R3): "Add .bps" validates and copies it, drop-ins are picked up by a folder rescan, the patch is applied to the verified clean ROM in memory at every launch, a hack whose file is gone cannot be launched. Saves live in saves/&lt;game&gt;/&lt;hack&gt;/. | Owner's "like DLC" model; patched ROMs never touch the disk. |
 | L3 | Hack validation: patch CRC, source CRC against all byte orders of the clean ROM (naming the expected version when it differs), target size, microcode scan (F3DEX3 rejected with an explanation, unknown microcode warned). | Clear rejections instead of crashes. Because the whole game runs on the interpreter, hacks that rebuild the game from source are not rejected for that reason. |
 | L4 | While a game runs, the launcher closes its SDL gamepads and waits. | Lets the game own the Steam Controller (lizard mode off, sensors on). |
+| L5 | Hacks are not classified as "data only" vs "code changing" at all: every hack runs through the same interpreter, so changed or new code just runs. Rejections are only for things that genuinely can't work (wrong base ROM version, damaged patch, F3DEX3 microcode, > 64 MB). | Result of S3 (interpreter only). Measured: all 26 of the owner's installable patches boot to their menus; OoT Redux and Pumkin Tower (64 MB total conversion) reach gameplay with Link moving. Total conversions rebuilt from the decomp (Missing Link, Sealed Palace, Ultimate Trial, Spaceworld 97, Don't Leave Us) boot too. |
+| L6 | Game hooks (gameplay detection, first-person flag, interpolation tags) use fixed addresses of the retail code; in hacks that rebuilt the game they simply don't fire. | Graceful: the hack still runs; gyro aim and gameplay logging need the retail layout. |
+
+## Testing
+
+| # | Decision | Reason |
+|---|----------|--------|
+| T1 | Verification is done from logs and captured frames: scripted controller input (`--press`), fast-forward (`--benchmark`), save states at checkpoints, full captures, contact sheets (thumbnail every N frames), frame dumps of the draw list, a heartbeat line every 10 s. | The game can't be watched or played by the builder; every claim in the report comes from one of these. |
+| T2 | Real-ROM unit tests read their data folders from ZELDA64_TEST_* environment variables. | No local paths (or names) in a public repository. |

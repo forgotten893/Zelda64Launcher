@@ -179,6 +179,9 @@ public static class GamePlayer
         using var sheet = sheetEvery > 0 ? new ContactSheet(captureDir, game.Id + (hackId != null ? "-" + hackId : "")) : null;
         var cpuTime = new Stopwatch();
         double lastHeartbeat = 0;
+        ushort lastButtons = 0; bool lastAim = false;
+        foreach (var gp in input.Gamepads) Log.Info($"Controller: {gp.Info}");
+        input.Connected += gp => Log.Info($"Controller connected: {gp.Info}");
         long fpsFrames = 0; double fpsTime = 0;
         fieldsAtStart = machine.Fields; // a loaded state starts mid-game
         var ui = new UiInput(input);
@@ -258,6 +261,14 @@ public static class GamePlayer
             {
                 mapper.AimActive = hooks.IsFirstPerson;
                 mapper.Apply(input, machine.Controllers[0], machine.Fields);
+                var pad0 = machine.Controllers[0];
+                if (pad0.Buttons != lastButtons && input.Primary != null)
+                {
+                    Log.Info($"input: N64 buttons {pad0.Buttons:X4} stick ({pad0.StickX},{pad0.StickY}) from {input.Primary.Name}" +
+                             (mapper.AimActive ? $", aiming with gyro ({input.Primary.State.Gyro.X:F2},{input.Primary.State.Gyro.Y:F2})" : ""));
+                    lastButtons = pad0.Buttons;
+                }
+                if (mapper.AimActive != lastAim) { Log.Info($"input: first-person aiming {(mapper.AimActive ? "on, gyro active" : "off")}"); lastAim = mapper.AimActive; }
                 cpuTime.Start();
                 machine.RunField();
                 cpuTime.Stop();
@@ -281,7 +292,7 @@ public static class GamePlayer
                 if (frame != null)
                 {
                     var mats = interpolate ? interp.Matrices(machine.Fields, fieldPhase) : interp.CurrentMatrices;
-                    renderer.Render(vf, frame, mats);
+                    renderer.Render(vf, frame, mats, interpolate ? interp.States() : default);
                     renderer.Present(vf, machine.ViOrigin, (int)machine.ViWidth, latest: frame);
                     framesRendered++;
                 }

@@ -65,6 +65,8 @@ public sealed class LauncherApp
             _ui!.Update();
             _frame++;
             foreach (var (f, a) in Script) if (f == _frame) _ui.Inject(a);
+            foreach (var a in _ui.Fired())
+                Log.Info($"UI {a} ({(_input.KeyboardIsLastUsed ? "keyboard" : _input.Primary?.Name ?? "?")}) on {_pages.Peek().GetType().Name}");
             _pages.Peek().Update(_ui);
             Render();
             foreach (var (f, p) in Captures) if (f == _frame) _capturePath = p;

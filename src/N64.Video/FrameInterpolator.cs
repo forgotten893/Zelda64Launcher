@@ -42,6 +42,7 @@ public sealed class FrameInterpolator
         if (_hasPrev) _interval = (int)Math.Clamp(field - _curField, 1, 6);
         _curField = field;
         BuildMatch();
+        BuildCallMatch();
         _cameraCut = ForceCut || DetectCut();
         ForceCut = false;
         FramesPushed++;
@@ -87,6 +88,88 @@ public sealed class FrameInterpolator
             if (!explicitKey && prevCounts.GetValueOrDefault(key) != curTotals[key]) continue;
             if (prevIndex.TryGetValue((key, occ), out int j)) { _match[i] = j; MatchedCount++; }
         }
+    }
+
+    // ------------------------------------------------------------------ scrolling textures
+    private int[] _callMatch = [];
+    private DrawState[] _statesOut = [];
+    private float _lastT = 1;
+    private bool _lastInterpolated;
+
+    /// <summary>Pairs each textured 3D draw with the same draw in the previous frame (same model key, same order).</summary>
+    private void BuildCallMatch()
+    {
+        int n = _cur.Calls.Count;
+        if (_callMatch.Length < n) _callMatch = new int[Math.Max(n, 256) * 2];
+        Array.Fill(_callMatch, -1, 0, n);
+        if (!_hasPrev) return;
+        var prevIndex = new Dictionary<(ulong, int), int>();
+        var counts = new Dictionary<ulong, int>();
+        for (int j = 0; j < _prev.Calls.Count; j++)
+        {
+            ulong key = CallKey(_prev, j);
+            if (key == 0) continue;
+            int occ = counts.GetValueOrDefault(key);
+            counts[key] = occ + 1;
+            prevIndex[(key, occ)] = j;
+        }
+        counts.Clear();
+        for (int i = 0; i < n; i++)
+        {
+            ulong key = CallKey(_cur, i);
+            if (key == 0) continue;
+            int occ = counts.GetValueOrDefault(key);
+            counts[key] = occ + 1;
+            if (prevIndex.TryGetValue((key, occ), out int j)) _callMatch[i] = j;
+        }
+    }
+
+    private static ulong CallKey(DrawFrame f, int callIndex)
+    {
+        var call = f.Calls[callIndex];
+        if (call.Kind != DrawKind.Triangles || call.VertexCount == 0) return 0;
+        uint m = f.Vertices[call.FirstVertex].Matrix;
+        if (m == 0 || m >= f.Matrices.Count) return 0;
+        ulong k = KeyOf(f.Matrices[(int)m]);
+        return k == 0 ? 0 : k * 31 + (ulong)f.States[call.StateIndex].Combine;
+    }
+
+    /// <summary>Draw states for the output frame last computed by <see cref="Matrices"/>: texture tile origins that
+    /// scroll every game frame (water, lava, clouds) are blended like the matrices. Empty = use the frame's own.</summary>
+    public ReadOnlySpan<DrawState> States()
+    {
+        if (!_lastInterpolated) return default;
+        int ns = _cur.States.Count;
+        if (_statesOut.Length < ns) _statesOut = new DrawState[Math.Max(ns, 256) * 2];
+        System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_cur.States).CopyTo(_statesOut);
+        for (int i = 0; i < _cur.Calls.Count; i++)
+        {
+            int j = _callMatch[i];
+            if (j < 0) continue;
+            ref var s = ref _statesOut[_cur.Calls[i].StateIndex];
+            var p = _prev.States[_prev.Calls[j].StateIndex];
+            s.Tex0 = ScrollBlend(p.Tex0, s.Tex0, _lastT);
+            s.Tex1 = ScrollBlend(p.Tex1, s.Tex1, _lastT);
+        }
+        return _statesOut.AsSpan(0, ns);
+    }
+
+    private static TextureBinding ScrollBlend(in TextureBinding a, in TextureBinding b, float t)
+    {
+        if (a.TextureId < 0 || b.TextureId < 0 || a.Width != b.Width || a.Height != b.Height) return b;
+        var r = b;
+        r.Sl = Scroll(a.Sl, b.Sl, b.MaskS != 0 ? 1 << b.MaskS : b.Width, t);
+        r.Tl = Scroll(a.Tl, b.Tl, b.MaskT != 0 ? 1 << b.MaskT : b.Height, t);
+        return r;
+    }
+
+    private static float Scroll(float a, float b, int period, float t)
+    {
+        if (a == b) return b;
+        float d = b - a;
+        if (period > 0) { if (d > period / 2f) d -= period; else if (d < -period / 2f) d += period; }
+        if (MathF.Abs(d) > 32) return b; // a jump, not a scroll
+        return b - d * (1 - t);
     }
 
     private static ulong KeyOf(in MatrixPair m) => m.Key != 0 ? m.Key : m.VertexAddress;
@@ -140,8 +223,11 @@ public sealed class FrameInterpolator
     {
         int n = _cur.Matrices.Count;
         double t = Math.Clamp((field - _curField + phase) / _interval, 0, 1);
+        _lastInterpolated = false;
         if (!_hasPrev || _cameraCut || t >= 0.999) return CurrentMatrices;
         float tf = (float)t;
+        _lastT = tf;
+        _lastInterpolated = true;
         for (int i = 0; i < n; i++)
         {
             var c = _cur.Matrices[i];

@@ -327,7 +327,7 @@ public sealed unsafe class N64Renderer : IDisposable
     // ================================================================== rendering
     /// <summary>Renders a recorded frame into its GPU targets with the given matrices (same count as
     /// frame.Matrices; interpolated or not). Records into the frame's command buffer.</summary>
-    public void Render(VulkanFrame vf, DrawFrame frame, ReadOnlySpan<MatrixPair> matrices)
+    public void Render(VulkanFrame vf, DrawFrame frame, ReadOnlySpan<MatrixPair> matrices, ReadOnlySpan<DrawState> stateOverride = default)
     {
         _renderNumber++;
         var slot = _slots[vf.FrameIndex];
@@ -358,7 +358,7 @@ public sealed unsafe class N64Renderer : IDisposable
         var blends = new BlendKind[stateCount];
         for (int i = 0; i < stateCount; i++)
         {
-            var st = frame.States[i];
+            var st = stateOverride.IsEmpty ? frame.States[i] : stateOverride[i];
             var (flags, blend) = BlendFor(st);
             blends[i] = blend;
             gs[i] = ToGpu(st, flags, 0);

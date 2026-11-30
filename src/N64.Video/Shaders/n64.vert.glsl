@@ -44,6 +44,9 @@ void main() {
         float x = clip.x * m.vpScale.x + clip.w * m.vpTrans.x;
         float y = clip.w * m.vpTrans.y - clip.y * m.vpScale.y;
         float z = (clip.z * m.vpScale.z + clip.w * m.vpTrans.z) / 1023.0;
+        // Orthographic projections (HUD, beating heart): the RSP clamps screen Z instead of clipping, so geometry
+        // slightly outside the depth range still shows. w is constant there, so clamping per vertex is exact.
+        if (abs(m.proj[2][3]) < 1e-6) z = clamp(z, 0.0, clip.w);
         gl_Position = vec4(x * 2.0 / pc.targetSize.x - clip.w, y * 2.0 / pc.targetSize.y - clip.w, z, clip.w);
         outClipZW = clip.zw;
     }

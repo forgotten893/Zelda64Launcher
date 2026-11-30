@@ -218,7 +218,7 @@ public sealed class SettingsPage : MenuPage
         void Save() { s.Save(); App.ApplyVideoSettings(); }
         Items =
         [
-            new MenuItem { Label = "V-Sync", Value = () => s.VSync ? "On" : "Off", Detail = () => "On: no tearing (FIFO). Off: lowest latency (mailbox / immediate).",
+            new MenuItem { Label = "V-Sync", Value = () => s.VSync ? "On" : "Off", Detail = () => "On: the game waits for the display (FIFO). Off: immediate; best with G-Sync/FreeSync and driver V-Sync.",
                 Adjust = _ => { s.VSync = !s.VSync; Save(); } },
             new MenuItem { Label = "Frame rate", Value = () => s.FrameRate switch
                 { FrameRateMode.Fps60 => "60 FPS", FrameRateMode.Fps120 => "120 FPS", FrameRateMode.MatchDisplay => "Match display", _ => "Original (20 FPS)" },

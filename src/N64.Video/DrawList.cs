@@ -129,7 +129,7 @@ public sealed class DrawFrame
         sb.AppendLine($"task {TaskNumber} field {Field}: {Vertices.Count} verts, {Calls.Count} calls, {Matrices.Count} matrices, {Textures.Count} textures");
         for (int i = 0; i < Targets.Count; i++)
             sb.AppendLine($"  target {i}: {Targets[i].Address:X6} {Targets[i].Width}x{Targets[i].Height} fmt {Targets[i].Format}/{Targets[i].Size} z {Targets[i].DepthAddress:X6}");
-        for (int i = 0; i < Math.Min(Matrices.Count, 12); i++)
+        for (int i = 0; i < Matrices.Count; i++)
         {
             var m = Matrices[i];
             sb.AppendLine($"  m{i}: vp scale {m.VpScale} trans {m.VpTrans} vtx {m.VertexAddress:X6}");
