@@ -1,6 +1,6 @@
 namespace Zelda64.Platform;
 
-public enum UiAction { Up, Down, Left, Right, Confirm, Back, TabPrev, TabNext, Menu }
+public enum UiAction { Up, Down, Left, Right, Confirm, Back, TabPrev, TabNext, Menu, Alt1, Alt2 }
 
 /// <summary>
 /// Menu navigation from any pad and the keyboard, with key repeat on the directions and tab switching.
@@ -12,7 +12,7 @@ public enum UiAction { Up, Down, Left, Right, Confirm, Back, TabPrev, TabNext, M
 /// </summary>
 public sealed class UiInput
 {
-    private const int Count = 9;
+    private const int Count = 11;
     private readonly Input _input;
     private readonly bool[] _held = new bool[Count], _wasHeld = new bool[Count], _fired = new bool[Count];
     private readonly double[] _nextRepeat = new double[Count];
@@ -42,6 +42,8 @@ public sealed class UiInput
         Set(UiAction.TabNext, (k.IsDown(Scancode.Tab) && !k.Shift) || k.IsDown(Scancode.E));
         Set(UiAction.TabPrev, (k.IsDown(Scancode.Tab) && k.Shift) || k.IsDown(Scancode.Q));
         Set(UiAction.Menu, k.IsDown(Scancode.F1));
+        Set(UiAction.Alt1, k.IsDown(Scancode.Delete) || k.IsDown(Scancode.X));
+        Set(UiAction.Alt2, k.IsDown(Scancode.Insert) || k.IsDown(Scancode.Y));
         foreach (var p in _input.Gamepads)
         {
             var s = p.State;
@@ -56,6 +58,8 @@ public sealed class UiInput
             Set(UiAction.TabPrev, s.IsDown(GamepadButton.LeftShoulder));
             Set(UiAction.TabNext, s.IsDown(GamepadButton.RightShoulder));
             Set(UiAction.Menu, s.IsDown(GamepadButton.Start));
+            Set(UiAction.Alt1, s.IsDown(GamepadButton.West));
+            Set(UiAction.Alt2, s.IsDown(GamepadButton.North));
         }
         double now = _input.Now;
         for (int i = 0; i < Count; i++)
@@ -73,6 +77,9 @@ public sealed class UiInput
 
     /// <summary>The action fired this frame (first press, or a repeat while held).</summary>
     public bool Pressed(UiAction a) => _fired[(int)a];
+
+    /// <summary>Fires an action this frame as if pressed (scripted UI tests).</summary>
+    public void Inject(UiAction a) => _fired[(int)a] = true;
     public bool Held(UiAction a) => _held[(int)a];
 
     /// <summary>All actions fired this frame.</summary>

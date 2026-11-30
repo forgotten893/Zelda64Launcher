@@ -352,6 +352,8 @@ public sealed unsafe class VulkanContext : IDisposable
         _images = [];
     }
 
+    private long _acquireFailures;
+
     private void Recreate()
     {
         Vk.DeviceWaitIdle(Device);
@@ -389,7 +391,14 @@ public sealed unsafe class VulkanContext : IDisposable
             r = KhrSwapchain.AcquireNextImage(Device, _swapchain, ulong.MaxValue, _imageAvailable[slot], default, &index);
         }
         if (r == Result.SuboptimalKhr) _dirty = true;
-        else if (r != Result.Success) { Log.Warn($"vkAcquireNextImageKHR: {r}"); _dirty = true; return null; }
+        else if (r != Result.Success)
+        {
+            // Typically a minimised / hidden window whose surface has no size: skip frames quietly.
+            if (_acquireFailures++ % 600 == 0) Log.Warn($"vkAcquireNextImageKHR: {r} (window minimised or resizing?)");
+            _dirty = true;
+            return null;
+        }
+        _acquireFailures = 0;
         Vk.ResetFences(Device, 1, in _fences[slot]);
 
         var cmd = _cmds[slot];
@@ -475,6 +484,11 @@ public sealed unsafe class VulkanContext : IDisposable
     /// <summary>Saves the next presented swapchain image as a PNG (written synchronously after that frame).</summary>
     public void RequestCapture(string pngPath) => _capturePath = pngPath;
 
+    /// <summary>Hands the next presented frame to <paramref name="onBitmap"/> (the bitmap is only valid during the
+    /// call; copy or scale it). Used for thumbnail strips / contact sheets.</summary>
+    public void RequestCapture(Action<SKBitmap> onBitmap) { _captureCallback = onBitmap; _capturePath = "<callback>"; }
+    private Action<SKBitmap>? _captureCallback;
+
     private bool RecordCapture(VulkanFrame frame)
     {
         ulong size = (ulong)frame.Extent.Width * frame.Extent.Height * 4;
@@ -527,6 +541,7 @@ public sealed unsafe class VulkanContext : IDisposable
                 if (rgba) px = (px & 0xFF00FF00) | ((px & 0xFF) << 16) | ((px >> 16) & 0xFF);
                 dst[i] = px | 0xFF000000;
             }
+            if (_captureCallback is { } cb) { _captureCallback = null; cb(bmp); return; }
             var dir = Path.GetDirectoryName(Path.GetFullPath(path));
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             using var data = bmp.Encode(SKEncodedImageFormat.Png, 100);

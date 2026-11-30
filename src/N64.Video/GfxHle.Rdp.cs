@@ -252,8 +252,10 @@ public sealed partial class GfxHle
             Frame.Calls.Add(new DrawCall { Kind = DrawKind.ClearDepth, Target = _target, StateIndex = AddState() });
             return;
         }
-        var color = cycle == 3 ? FillColorFor() : _state.PrimColor;
-        RectQuad(x0, y0, x1, y1, 0, 0, 0, 0, color, textured: false, DrawKind.FillRect);
+        // Only fill mode writes a solid color; in 1/2-cycle mode a filled rectangle goes through the combiner and
+        // blender like any primitive (fades use this with prim alpha).
+        if (cycle == 3) RectQuad(x0, y0, x1, y1, 0, 0, 0, 0, FillColorFor(), textured: false, DrawKind.FillRect);
+        else RectQuad(x0, y0, x1, y1, 0, 0, 0, 0, _state.PrimColor, textured: false, DrawKind.Triangles);
     }
 
     private Vector4 FillColorFor()

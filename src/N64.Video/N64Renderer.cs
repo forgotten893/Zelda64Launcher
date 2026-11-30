@@ -569,9 +569,21 @@ public sealed unsafe class N64Renderer : IDisposable
 
     /// <summary>Blits the target holding <paramref name="viOrigin"/> to the swapchain image, letterboxed to 4:3
     /// (or <paramref name="aspect"/>). Returns false when there is nothing to show yet.</summary>
-    public bool Present(VulkanFrame vf, uint viOrigin, int width, float aspect = 4f / 3f)
+    public bool Present(VulkanFrame vf, uint viOrigin, int width, float aspect = 4f / 3f, DrawFrame? latest = null)
     {
-        var t = FindTarget(viOrigin, width);
+        // Prefer the framebuffer the newest frame drew into (the game shows it at the next VI swap anyway);
+        // fall back to what the VI points at.
+        Target? t = null;
+        if (latest != null)
+        {
+            int best = -1, bestVerts = 0;
+            var perTarget = new int[latest.Targets.Count];
+            foreach (var call in latest.Calls) if (call.Kind != DrawKind.ClearDepth) perTarget[call.Target] += Math.Max(1, call.VertexCount);
+            for (int i = 0; i < perTarget.Length; i++)
+                if (perTarget[i] > bestVerts && latest.Targets[i].Width == width) { bestVerts = perTarget[i]; best = i; }
+            if (best >= 0) _targets.TryGetValue((latest.Targets[best].Address, latest.Targets[best].Width), out t);
+        }
+        t ??= FindTarget(viOrigin, width);
         if (t == null) return false;
         var cmd = vf.CommandBuffer;
         _ctx.CmdImageBarrier(cmd, t.Color, t.ColorLayout, ImageLayout.TransferSrcOptimal);

@@ -118,6 +118,36 @@ public sealed class DrawFrame
     public long Field;
     public long TaskNumber;
 
+    /// <summary>Text dump for debugging (targets, calls, modes, first vertices).</summary>
+    public string Dump(int maxCalls = 400)
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine($"task {TaskNumber} field {Field}: {Vertices.Count} verts, {Calls.Count} calls, {Matrices.Count} matrices, {Textures.Count} textures");
+        for (int i = 0; i < Targets.Count; i++)
+            sb.AppendLine($"  target {i}: {Targets[i].Address:X6} {Targets[i].Width}x{Targets[i].Height} fmt {Targets[i].Format}/{Targets[i].Size} z {Targets[i].DepthAddress:X6}");
+        for (int i = 0; i < Math.Min(Matrices.Count, 12); i++)
+        {
+            var m = Matrices[i];
+            sb.AppendLine($"  m{i}: vp scale {m.VpScale} trans {m.VpTrans} vtx {m.VertexAddress:X6}");
+            sb.AppendLine($"     mv {m.ModelView}");
+            sb.AppendLine($"     pr {m.Projection}");
+        }
+        int n = 0;
+        foreach (var c in Calls)
+        {
+            if (n++ >= maxCalls) { sb.AppendLine("  ..."); break; }
+            var s = States[c.StateIndex];
+            sb.Append($"  {c.Kind} t{c.Target} v{c.FirstVertex}+{c.VertexCount} cyc {(s.OtherModeH >> 20) & 3} comb {s.Combine:X14} L {s.OtherModeL:X8} H {s.OtherModeH:X8} z {(c.DepthTest ? "T" : "-")}{(c.DepthWrite ? "W" : "-")} tex {s.Tex0.TextureId}/{s.Tex1.TextureId} prim {s.PrimColor} sc {s.Scissor}");
+            if (c.VertexCount > 0)
+            {
+                var v = Vertices[c.FirstVertex];
+                sb.Append($" v0 ({v.Position.X:F1},{v.Position.Y:F1},{v.Position.Z:F2}) m{v.Matrix} f{v.Flags} st ({v.St.X:F1},{v.St.Y:F1}) col {v.Color}");
+            }
+            sb.AppendLine();
+        }
+        return sb.ToString();
+    }
+
     public void CopyFrom(DrawFrame o)
     {
         Clear();

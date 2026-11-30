@@ -17,6 +17,8 @@ public sealed class PlayerOptions
     public readonly List<string> Presses = [];
     public bool? Fullscreen;
     public bool Benchmark;
+    /// <summary>Thumbnail every N fields into contact sheets (0 = off; defaults to 4 when --capture-dir is given).</summary>
+    public int SheetEvery = -1;
 
     public static PlayerOptions Parse(string[] args)
     {
@@ -30,12 +32,20 @@ public sealed class PlayerOptions
                 case "--hack": o.HackPath = Next(); break;
                 case "--hack-id": o.HackId = Next(); break;
                 case "--capture": o.CaptureFields.AddRange(Next().Split(',').Select(long.Parse)); break;
+                case "--capture-every":
+                {
+                    var p = Next().Split(':');
+                    long step = long.Parse(p[0]), from = p.Length > 1 ? long.Parse(p[1]) : step, to = p.Length > 2 ? long.Parse(p[2]) : 100000;
+                    for (long x = from; x <= to; x += step) o.CaptureFields.Add(x);
+                    break;
+                }
                 case "--capture-dir": o.CaptureDir = Next(); break;
                 case "--exit-after": o.ExitAfterFields = long.Parse(Next()); break;
                 case "--press": o.Presses.Add(Next()); break;
                 case "--fullscreen": o.Fullscreen = true; break;
                 case "--windowed": o.Fullscreen = false; break;
                 case "--benchmark": o.Benchmark = true; break;
+                case "--sheet-every": o.SheetEvery = int.Parse(Next()); break;
             }
         }
         return o;
@@ -104,6 +114,7 @@ public static class GamePlayer
         {
             if (settings.Rumble) input.Primary?.Rumble(on ? 0.6f : 0, on ? 0.6f : 0, on ? 2000u : 0);
         };
+        var hooks = new GameHooks(game, machine);
         machine.BootHle();
         Log.Info($"Video: Vulkan on {vk.GpuName}, present mode {vk.PresentMode}, interpolation {(settings.Interpolation ? "on" : "off")}, target {settings.FrameRate}");
 
@@ -122,6 +133,8 @@ public static class GamePlayer
         var captures = new Queue<long>(opt.CaptureFields.OrderBy(f => f));
         string captureDir = opt.CaptureDir ?? AppPaths.Captures;
         long framesRendered = 0;
+        int sheetEvery = opt.SheetEvery >= 0 ? opt.SheetEvery : (opt.CaptureDir != null ? 4 : 0);
+        using var sheet = sheetEvery > 0 ? new ContactSheet(captureDir, game.Id + (hackId != null ? "-" + hackId : "")) : null;
         var cpuTime = new Stopwatch();
 
         while (!window.CloseRequested)
@@ -160,13 +173,22 @@ public static class GamePlayer
                 {
                     var mats = interpolate ? interp.Matrices(machine.Fields, fieldPhase) : interp.CurrentMatrices;
                     renderer.Render(vf, frame, mats);
-                    renderer.Present(vf, machine.ViOrigin, (int)machine.ViWidth);
+                    renderer.Present(vf, machine.ViOrigin, (int)machine.ViWidth, latest: frame);
                     framesRendered++;
                 }
-                if (captures.Count > 0 && machine.Fields >= captures.Peek())
+                bool fullCapture = captures.Count > 0 && machine.Fields >= captures.Peek();
+                if (sheet != null && !fullCapture && ran > 0 && machine.Fields % sheetEvery == 0)
+                {
+                    long fieldNow = machine.Fields;
+                    string? note = hooks.PlayerHasControl ? "ctrl" : hooks.InGameplay ? $"cs{hooks.CutsceneState}" : null;
+                    vk.RequestCapture(bmp => sheet.Add(bmp, fieldNow, note));
+                }
+                if (fullCapture)
                 {
                     long f = captures.Dequeue();
-                    vk.RequestCapture(Path.Combine(captureDir, $"{game.Id}{(hackId != null ? "-" + hackId : "")}-field{f}.png"));
+                    string capName = Path.Combine(captureDir, $"{game.Id}{(hackId != null ? "-" + hackId : "")}-field{f}");
+                    vk.RequestCapture(capName + ".png");
+                    if (interp.Current != null) File.WriteAllText(capName + ".txt", $"VI origin {machine.ViOrigin:X6} width {machine.ViWidth} fmt {machine.ViFormat}\n" + interp.Current.Dump());
                 }
                 vk.EndFrame(vf);
             }
@@ -177,6 +199,9 @@ public static class GamePlayer
                 machine.Cart.SaveDirty = false;
                 WriteSave(savePath, machine.Cart.Save);
             }
+            if (hooks.InGameplay && machine.Fields % 120 == 0 && ran > 0)
+                Log.Info($"field {machine.Fields}: player {(hooks.PlayerHasControl ? "HAS CONTROL" : "no control")}, cutscene {hooks.CutsceneState}, " +
+                         $"Link at {hooks.PlayerPosition?.ToString("F0") ?? "-"}, entrance 0x{hooks.Entrance:X4}");
             if (machine.Fields % 600 == 0 && ran > 0)
                 Log.Info($"field {machine.Fields}: {pacer.MeasuredFps:F1} fps out, cpu {cpuTime.Elapsed.TotalMilliseconds / Math.Max(1, machine.Fields):F2} ms/field, " +
                          $"gfx tasks {gfx.TaskNumber}, ucode {string.Join(" | ", gfx.MicrocodeNames.Values.Distinct())}");
@@ -184,6 +209,7 @@ public static class GamePlayer
             if (!opt.Benchmark) pacer.Wait();
         }
         if (machine.Cart.SaveDirty) WriteSave(savePath, machine.Cart.Save);
+        Log.Info($"Gameplay reached: {(hooks.InGameplay ? $"yes, at field {hooks.GameplayStartedField}" : "no")}; gameMode now {hooks.GameMode}");
         Log.Info($"Exit at field {machine.Fields}, {framesRendered} frames rendered, cpu {cpuTime.Elapsed.TotalSeconds:F1} s");
         return 0;
     }

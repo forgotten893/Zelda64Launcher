@@ -1,0 +1,84 @@
+using N64;
+using Zelda64.Platform;
+
+namespace Zelda64.Game;
+
+/// <summary>
+/// Game-specific knowledge: addresses of functions in each game's static code (NTSC-U 1.0 OoT, NTSC-U MM), taken
+/// from the decompilation projects' symbol maps during development (the maps themselves are not part of this
+/// repo). Used to log progress (entering gameplay) and, later, for interpolation tags, camera cuts and aiming.
+/// </summary>
+public sealed class GameHooks
+{
+    private readonly GameInfo _game;
+    private readonly Machine _m;
+    private readonly Dictionary<uint, Action<Vr4300>> _handlers = [];
+
+    /// <summary>True once the game has entered its gameplay state (Play_Init ran).</summary>
+    public bool InGameplay { get; private set; }
+    public long GameplayStartedField { get; private set; } = -1;
+    public int PlayInits { get; private set; }
+
+    public uint PlayInit => _game.Id == "oot" ? 0x8009A750u : 0x8016A2C8u;
+    // gSaveContext (OoT 0x8011A5D0, MM 0x801EF670): save.entrance at +0, gameMode at +0x135C (OoT) / +0x3CA8 (MM).
+    private uint SaveContext => _game.Id == "oot" ? 0x8011A5D0u : 0x801EF670u;
+    private uint GameModeAddr => SaveContext + (_game.Id == "oot" ? 0x135Cu : 0x3CA8u);
+
+    public int GameMode => (int)_m.Read32(GameModeAddr & 0x1FFFFFFF);
+    public int Entrance => _game.Id == "oot" ? (int)_m.Read32(SaveContext & 0x1FFFFFFF) : (int)_m.Read32(SaveContext & 0x1FFFFFFF);
+
+    /// <summary>PlayState pointer captured at Play_Init (valid while in that play state).</summary>
+    public uint Play { get; private set; }
+
+    // PlayState offsets (decomp): actorCtx.actorLists[ACTORCAT_PLAYER].head, csCtx.state; Actor.world.pos at +0x24.
+    private uint PlayerPtrOffset => _game.Id == "oot" ? 0x1C44u : 0x1CD8u;
+    private uint CsStateOffset => _game.Id == "oot" ? 0x1D6Cu : 0x1F2Cu;
+
+    private uint Ram32(uint va) => _m.Read32(va & 0x1FFFFFFF);
+    private float RamF(uint va) => BitConverter.UInt32BitsToSingle(Ram32(va));
+
+    /// <summary>Link's world position, or null when no player actor exists.</summary>
+    public System.Numerics.Vector3? PlayerPosition
+    {
+        get
+        {
+            if (Play == 0) return null;
+            uint player = Ram32(Play + PlayerPtrOffset);
+            if ((player & 0xFF000000) != 0x80000000) return null;
+            return new System.Numerics.Vector3(RamF(player + 0x24), RamF(player + 0x28), RamF(player + 0x2C));
+        }
+    }
+
+    /// <summary>Cutscene state (0 = no cutscene).</summary>
+    public int CutsceneState => Play == 0 ? -1 : _m.Rdram[(Play + CsStateOffset) & 0x7FFFFF];
+
+    /// <summary>The player is in normal gameplay with no cutscene running.</summary>
+    public bool PlayerHasControl => InGameplay && GameMode == 0 && CutsceneState == 0 && PlayerPosition != null;
+
+    private static string ModeName(int mode) => mode switch
+    {
+        0 => "normal", 1 => "title screen", 2 => "file select", 3 => "end credits", 4 => "owl save", _ => "?",
+    };
+
+    public GameHooks(GameInfo game, Machine m)
+    {
+        _game = game;
+        _m = m;
+        _handlers[PlayInit] = cpu =>
+        {
+            PlayInits++;
+            Play = (uint)cpu.Gpr[4];
+            int mode = GameMode;
+            // The title screen and attract demos are play states too; gameMode 0 means the player is in control.
+            if (mode == 0 && !InGameplay) { InGameplay = true; GameplayStartedField = _m.Fields; }
+            Log.Info($"Play_Init #{PlayInits} at field {_m.Fields}: gameMode {mode} ({ModeName(mode)}), entrance 0x{Entrance:X4}" +
+                     (mode == 0 ? " -> GAMEPLAY" : ""));
+        };
+        m.Cpu.HookAddresses = [.. _handlers.Keys];
+        m.Cpu.FunctionHook = (cpu, pc) =>
+        {
+            if (_handlers.TryGetValue(pc, out var h)) h(cpu);
+            return false; // observe only: the game's own code still runs
+        };
+    }
+}
