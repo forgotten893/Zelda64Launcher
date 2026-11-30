@@ -381,7 +381,7 @@ public static class GamePlayer
                 fpsFrames = framesRendered; fpsTime = tNow;
                 if (audioOut != null) { Log.Info($"audio: {audioSamples / 2} frames at {audioRate} Hz, peak {audioPeak}, queued {audioOut.QueuedMs:F0} ms, underruns {audioOut.Underruns}, alist tasks {audioHle.TasksRun}"); audioPeak = 0; }
                 Log.Info($"field {machine.Fields}: {fpsOut:F1} fps out, cpu {cpuTime.Elapsed.TotalMilliseconds / Math.Max(1, machine.Fields):F2} ms/field, " +
-                         $"gfx tasks {gfx.TaskNumber}, ucode {string.Join(" | ", gfx.MicrocodeNames.Values.Distinct())}; " +
+                         $"gfx tasks {gfx.TaskNumber}, skipped S2DEX obj [{string.Join(",", gfx.SkippedObjCommands.Skip(1))}], ucode {string.Join(" | ", gfx.MicrocodeNames.Values.Distinct())}; " +
                          $"interpolation {(interpolate ? "on" : "off")}: {interp.PairsMatched}/{interp.PairsSeen} matrices matched, {interp.Cuts}/{interp.FramesPushed} frames cut, game frame every {interp.Interval} fields");
             }
             if (clock.Elapsed.TotalSeconds - lastHeartbeat >= 10)

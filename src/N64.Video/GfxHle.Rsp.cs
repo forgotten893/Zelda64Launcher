@@ -45,6 +45,8 @@ public sealed partial class GfxHle
     private uint _rdpHalf1, _rdpHalf2;
 
     private bool _s2dex;
+    /// <summary>S2DEX object commands seen and not drawn, by opcode (diagnostics; never reset).</summary>
+    public readonly long[] SkippedObjCommands = new long[9];
 
     private uint Seg(uint a) => (_segments[(a >> 24) & 0xF] + (a & 0x00FFFFFF)) & 0x7FFFFF;
 
@@ -81,7 +83,7 @@ public sealed partial class GfxHle
             uint w0 = BigEndian(_ram, pc), w1 = BigEndian(_ram, pc + 4);
             pc = (pc + 8) & 0x7FFFFF;
             byte op = (byte)(w0 >> 24);
-            if (_s2dex && op is >= 0x01 and <= 0x08) continue; // S2DEX object commands: sprites are not drawn yet
+            if (_s2dex && op is >= 0x01 and <= 0x08) { SkippedObjCommands[op]++; continue; } // S2DEX object commands: sprites are not drawn yet
             switch (op)
             {
                 case 0x00: break; // G_NOOP
