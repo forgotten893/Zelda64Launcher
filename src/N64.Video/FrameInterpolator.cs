@@ -1,0 +1,178 @@
+using System.Numerics;
+
+namespace N64.Video;
+
+/// <summary>
+/// Transform-based frame interpolation. The game draws a new frame every few fields (20 FPS logic); between two
+/// recorded frames the newest one is re-rendered with every matrix blended from its counterpart in the previous
+/// frame. Matrices are matched by an explicit key when game hooks provide one, otherwise by the model data they
+/// draw (vertex address) and the order it appears in. Anything unmatched, teleporting, or flagged as a camera cut
+/// is shown as-is (graceful fallback for new actors/effects in romhacks).
+/// </summary>
+public sealed class FrameInterpolator
+{
+    private DrawFrame _prev = new(), _cur = new();
+    private bool _hasPrev, _hasCur;
+    private long _curField;
+    private int _interval = 3;
+    private int[] _match = [];
+    private MatrixPair[] _out = [];
+    private bool _cameraCut;
+
+    /// <summary>Set by game hooks when the camera cuts this frame (scene change, cutscene shot).</summary>
+    public bool ForceCut;
+
+    /// <summary>Translation jump (game units) above which a matrix is not interpolated.</summary>
+    public float TeleportDistance = 600;
+
+    public DrawFrame? Current => _hasCur ? _cur : null;
+    public ReadOnlySpan<MatrixPair> CurrentMatrices => System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_cur.Matrices);
+    public int Interval => _interval;
+    public bool LastWasCut => _cameraCut;
+    public int MatchedCount { get; private set; }
+
+    public void Push(DrawFrame f, long field)
+    {
+        (_prev, _cur) = (_cur, _prev);
+        _hasPrev = _hasCur;
+        _cur.CopyFrom(f);
+        _hasCur = true;
+        if (_hasPrev) _interval = (int)Math.Clamp(field - _curField, 1, 6);
+        _curField = field;
+        BuildMatch();
+        _cameraCut = ForceCut || DetectCut();
+        ForceCut = false;
+    }
+
+    private void BuildMatch()
+    {
+        int n = _cur.Matrices.Count;
+        if (_match.Length < n) _match = new int[Math.Max(n, 256) * 2];
+        if (_out.Length < n) _out = new MatrixPair[Math.Max(n, 256) * 2];
+        MatchedCount = 0;
+        if (!_hasPrev) { Array.Fill(_match, -1, 0, n); return; }
+        var prevIndex = new Dictionary<(ulong, int), int>(_prev.Matrices.Count);
+        var counts = new Dictionary<ulong, int>();
+        for (int j = 1; j < _prev.Matrices.Count; j++)
+        {
+            ulong key = KeyOf(_prev.Matrices[j]);
+            if (key == 0) continue;
+            int occ = counts.GetValueOrDefault(key);
+            counts[key] = occ + 1;
+            prevIndex[(key, occ)] = j;
+        }
+        var prevCounts = counts;
+        counts = new Dictionary<ulong, int>();
+        // Occurrence totals in the new frame: when a model appears a different number of times (effects spawning
+        // or dying), order-based pairing is unreliable, so those are not interpolated.
+        var curTotals = new Dictionary<ulong, int>();
+        for (int i = 1; i < n; i++) { ulong k = KeyOf(_cur.Matrices[i]); if (k != 0) curTotals[k] = curTotals.GetValueOrDefault(k) + 1; }
+        _match[0] = -1;
+        for (int i = 1; i < n; i++)
+        {
+            _match[i] = -1;
+            var m = _cur.Matrices[i];
+            if (m.Key == ulong.MaxValue) continue;
+            ulong key = KeyOf(m);
+            if (key == 0) continue;
+            int occ = counts.GetValueOrDefault(key);
+            counts[key] = occ + 1;
+            bool explicitKey = m.Key != 0;
+            if (!explicitKey && prevCounts.GetValueOrDefault(key) != curTotals[key]) continue;
+            if (prevIndex.TryGetValue((key, occ), out int j)) { _match[i] = j; MatchedCount++; }
+        }
+    }
+
+    private static ulong KeyOf(in MatrixPair m) => m.Key != 0 ? m.Key : m.VertexAddress;
+
+    private bool DetectCut()
+    {
+        if (!_hasPrev || _prev.Matrices.Count < 2 || _cur.Matrices.Count < 2) return true;
+        // Compare the main camera (the most used projection) of both frames.
+        var a = MainProjection(_prev);
+        var b = MainProjection(_cur);
+        float diff = 0, norm = 0;
+        for (int r = 0; r < 4; r++)
+            for (int c = 0; c < 4; c++)
+            {
+                float x = a[r, c], y = b[r, c];
+                diff += (x - y) * (x - y);
+                norm += y * y;
+            }
+        return norm > 0 && diff / norm > 0.08f;
+    }
+
+    private static Matrix4x4 MainProjection(DrawFrame f)
+    {
+        var counts = new Dictionary<Matrix4x4, int>();
+        Matrix4x4 best = Matrix4x4.Identity;
+        int bestN = 0;
+        for (int i = 1; i < f.Matrices.Count; i++)
+        {
+            var p = f.Matrices[i].Projection;
+            int c = counts.GetValueOrDefault(p) + 1;
+            counts[p] = c;
+            if (c > bestN) { bestN = c; best = p; }
+        }
+        return best;
+    }
+
+    /// <summary>Matrices for an output frame: <paramref name="field"/> is the current field count, <paramref name="phase"/>
+    /// the fraction (0..1] of the way to the next field.</summary>
+    public ReadOnlySpan<MatrixPair> Matrices(long field, double phase)
+    {
+        int n = _cur.Matrices.Count;
+        double t = Math.Clamp((field - _curField + phase) / _interval, 0, 1);
+        if (!_hasPrev || _cameraCut || t >= 0.999) return CurrentMatrices;
+        float tf = (float)t;
+        for (int i = 0; i < n; i++)
+        {
+            var c = _cur.Matrices[i];
+            int j = _match[i];
+            if (j >= 0)
+            {
+                var p = _prev.Matrices[j];
+                c.ModelView = Blend(p.ModelView, c.ModelView, tf, TeleportDistance);
+                c.Projection = Matrix4x4.Lerp(p.Projection, c.Projection, tf);
+            }
+            else if (i > 0)
+            {
+                // Unmatched geometry (new actor, effect) still moves with the camera.
+                c.Projection = CameraFor(c.Projection, tf);
+            }
+            _out[i] = c;
+        }
+        return _out.AsSpan(0, n);
+    }
+
+    private Matrix4x4 CameraFor(Matrix4x4 curProj, float t)
+    {
+        // Find a matched pair using the same projection and reuse its blended projection.
+        for (int i = 1; i < _cur.Matrices.Count; i++)
+        {
+            if (_match[i] < 0) continue;
+            if (_cur.Matrices[i].Projection == curProj)
+                return Matrix4x4.Lerp(_prev.Matrices[_match[i]].Projection, curProj, t);
+        }
+        return curProj;
+    }
+
+    /// <summary>Blends two affine transforms: scale and translation linearly, rotation by quaternion slerp.</summary>
+    public static Matrix4x4 Blend(in Matrix4x4 a, in Matrix4x4 b, float t, float teleport)
+    {
+        if (a == b) return b;
+        var ta = a.Translation; var tb = b.Translation;
+        if (Vector3.DistanceSquared(ta, tb) > teleport * teleport) return b;
+        if (Matrix4x4.Decompose(a, out var sa, out var ra, out var pa) && Matrix4x4.Decompose(b, out var sb, out var rb, out var pb) &&
+            IsFinite(sa) && IsFinite(sb) && Math.Abs(a.M14) + Math.Abs(a.M24) + Math.Abs(a.M34) < 1e-4f)
+        {
+            var s = Vector3.Lerp(sa, sb, t);
+            var r = Quaternion.Slerp(ra, rb, t);
+            var p = Vector3.Lerp(pa, pb, t);
+            return Matrix4x4.CreateScale(s) * Matrix4x4.CreateFromQuaternion(r) * Matrix4x4.CreateTranslation(p);
+        }
+        return Matrix4x4.Lerp(a, b, t);
+    }
+
+    private static bool IsFinite(Vector3 v) => float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
+}

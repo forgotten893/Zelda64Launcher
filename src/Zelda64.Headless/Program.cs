@@ -17,6 +17,11 @@ var saveType = code == "NZSE" ? SaveType.Flash128K : SaveType.Sram32K;
 var machine = new Machine(new Cartridge(rom, saveType));
 if (args.Contains("--trace")) machine.Trace = s => Console.WriteLine($"  [{machine.Cycles}] {s}");
 machine.BootHle();
+var gfx = new N64.Video.GfxHle();
+machine.Rsp = gfx;
+long frames = 0, verts = 0, calls = 0;
+gfx.FrameRecorded += f => { frames++; verts += f.Vertices.Count; calls += f.Calls.Count;
+    if (args.Contains("--frames")) Console.WriteLine($"  gfx {f.TaskNumber} field {f.Field}: {f.Vertices.Count} verts {f.Calls.Count} calls {f.Matrices.Count} mtx {f.Textures.Count} tex targets [{string.Join(",", f.Targets.Select(t => $"{t.Address:X6}:{t.Width}x{t.Height}"))}]"); };
 
 // --syms <toml> --watch f1,f2: log every call to the named functions (debugging aid).
 Symbols? syms = null;
@@ -56,6 +61,7 @@ for (int f = 0; f < fields; f++)
     }
 }
 double secs = sw.Elapsed.TotalSeconds;
+Console.WriteLine($"gfx frames {frames}, avg {verts / Math.Max(1, frames)} verts {calls / Math.Max(1, frames)} calls; microcode: {string.Join(" | ", gfx.MicrocodeNames.Values.Distinct())}; unsupported tasks {gfx.UnsupportedTasks}");
 Console.WriteLine($"{fields} fields in {secs:F2} s = {fields / secs:F1} fields/s ({fields / secs / 60:F2}x real time), " +
                   $"{machine.Cpu.Instructions / secs / 1e6:F1} MIPS");
 return 0;

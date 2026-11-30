@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Zelda64.Platform</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Silk.NET.Vulkan" Version="2.23.0" />
+    <PackageReference Include="Silk.NET.Vulkan.Extensions.KHR" Version="2.23.0" />
+    <PackageReference Include="SkiaSharp" Version="3.119.1" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="3.119.1" />
+  </ItemGroup>
+
+  <!-- SDL 3.4.20 (official libsdl-org release, zlib licence) for Windows x64, copied next to every program that
+       references this project. Linux uses the system libSDL3.so.0. -->
+  <ItemGroup>
+    <None Include="native\win-x64\SDL3.dll" Link="SDL3.dll" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+    <None Include="native\win-x64\SDL3-LICENSE.txt" Link="SDL3-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
+
+  <!-- SPIR-V compiled from Shaders\*.glsl by Shaders\compile.ps1 (committed: building needs no shader compiler). -->
+  <ItemGroup>
+    <EmbeddedResource Include="Shaders\*.spv" LogicalName="Zelda64.Platform.Shaders.%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <!-- Button prompts: Kenney Input Prompts 1.5 (CC0), Assets\Glyphs\<family>\<GlyphButton>.png. -->
+  <ItemGroup>
+    <!-- default manifest names: Zelda64.Platform.Assets.Glyphs.<family>.<button>.png -->
+    <EmbeddedResource Include="Assets\Glyphs\**\*.png" />
+    <None Include="Assets\Glyphs\Kenney-License.txt" />
+  </ItemGroup>
+</Project>

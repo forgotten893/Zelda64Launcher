@@ -1,1 +1,1 @@
-Console.WriteLine("MajorasMask");
+return Zelda64.Game.GamePlayer.Run(Zelda64.Game.GameInfo.MajorasMask, args);

@@ -1,0 +1,618 @@
+using System.Numerics;
+using System.Runtime.InteropServices;
+using Silk.NET.Vulkan;
+using Zelda64.Platform;
+using VkBuffer = Silk.NET.Vulkan.Buffer;
+using VkImage = Silk.NET.Vulkan.Image;
+
+namespace N64.Video;
+
+/// <summary>
+/// Vulkan renderer for recorded N64 frames. Every N64 color image gets a persistent GPU render target (scaled up),
+/// the combiner runs in an uber shader, blending/depth come from the RDP modes. A frame can be rendered several
+/// times with different (interpolated) matrices; <see cref="Present"/> blits a target to the window.
+/// </summary>
+public sealed unsafe class N64Renderer : IDisposable
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GpuMatrix { public Matrix4x4 Mv, Proj; public Vector4 VpScale, VpTrans; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GpuState
+    {
+        public uint Comb0, Comb1, ModeH, ModeL;
+        public Vector4 Prim, Env, Fog, Blend, Fill;
+        public uint Geo, BlendFlags, Cycle, Kind;
+        public Vector4 Misc, FogParams;
+        public Vector4 T0a, T0b; public int T0Mask, T0MaskT, T0Flags, T0Valid;
+        public Vector4 T1a, T1b; public int T1Mask, T1MaskT, T1Flags, T1Valid;
+    }
+
+    private const uint BfFogCycle = 1, BfAlphaCompare = 2, BfCvgCutout = 4, BfFill = 8, BfCopy = 16;
+    private enum BlendKind { Opaque, Alpha, Additive }
+
+    private sealed class Target
+    {
+        public uint Address;
+        public int Width, Height, Scale;
+        public VkImage Color, Depth;
+        public DeviceMemory ColorMem, DepthMem;
+        public ImageView ColorView, DepthView;
+        public ImageLayout ColorLayout = ImageLayout.Undefined, DepthLayout = ImageLayout.Undefined;
+        public bool PendingDepthClear = true, Fresh = true;
+        public uint DepthAddress;
+        public long LastUsed;
+    }
+
+    private sealed class GpuTexture
+    {
+        public VkImage Image; public DeviceMemory Memory; public ImageView View; public long LastUsed;
+    }
+
+    private sealed class Slot
+    {
+        public VkBuffer Vertices, Matrices, States, Staging;
+        public DeviceMemory VerticesMem, MatricesMem, StatesMem, StagingMem;
+        public void* VerticesPtr, MatricesPtr, StatesPtr, StagingPtr;
+        public ulong VerticesCap, MatricesCap, StatesCap, StagingCap;
+        public DescriptorPool Pool;
+        public DescriptorSet Set0;
+        public List<GpuTexture> DeferredDelete = [];
+    }
+
+    private readonly VulkanContext _ctx;
+    private readonly Vk _vk;
+    private readonly Device _device;
+    private readonly DescriptorSetLayout _set0Layout, _set1Layout;
+    private readonly PipelineLayout _layout;
+    private readonly ShaderModule _vert, _frag;
+    private readonly Pipeline[] _pipelines = new Pipeline[3];
+    private readonly Sampler _nearest;
+    private readonly Slot[] _slots;
+    private readonly Dictionary<(uint, int), Target> _targets = [];
+    private readonly Dictionary<ulong, GpuTexture> _textures = [];
+    private GpuTexture _white = null!;
+    private long _renderNumber;
+    private const Format ColorFormat = Format.R8G8B8A8Unorm, DepthFormat = Format.D32Sfloat;
+
+    /// <summary>Resolution multiplier for N64 framebuffers (0 = fit the window height).</summary>
+    public int ResolutionScale { get; set; }
+    public int ActiveScale { get; private set; } = 1;
+
+    public N64Renderer(VulkanContext ctx)
+    {
+        _ctx = ctx;
+        _vk = ctx.Vk;
+        _device = ctx.Device;
+        var asm = typeof(N64Renderer).Assembly;
+        _vert = ctx.CreateShaderModule(ShaderLibrary.Load(asm, "N64.Video.Shaders.n64.vert.spv"));
+        _frag = ctx.CreateShaderModule(ShaderLibrary.Load(asm, "N64.Video.Shaders.n64.frag.spv"));
+
+        var b0 = stackalloc DescriptorSetLayoutBinding[2];
+        b0[0] = new DescriptorSetLayoutBinding { Binding = 0, DescriptorType = DescriptorType.StorageBuffer, DescriptorCount = 1, StageFlags = ShaderStageFlags.VertexBit };
+        b0[1] = new DescriptorSetLayoutBinding { Binding = 1, DescriptorType = DescriptorType.StorageBuffer, DescriptorCount = 1, StageFlags = ShaderStageFlags.VertexBit | ShaderStageFlags.FragmentBit };
+        var i0 = new DescriptorSetLayoutCreateInfo { SType = StructureType.DescriptorSetLayoutCreateInfo, BindingCount = 2, PBindings = b0 };
+        VulkanContext.Check(_vk.CreateDescriptorSetLayout(_device, in i0, null, out _set0Layout), "set0 layout");
+        var b1 = stackalloc DescriptorSetLayoutBinding[2];
+        b1[0] = new DescriptorSetLayoutBinding { Binding = 0, DescriptorType = DescriptorType.CombinedImageSampler, DescriptorCount = 1, StageFlags = ShaderStageFlags.FragmentBit };
+        b1[1] = new DescriptorSetLayoutBinding { Binding = 1, DescriptorType = DescriptorType.CombinedImageSampler, DescriptorCount = 1, StageFlags = ShaderStageFlags.FragmentBit };
+        var i1 = new DescriptorSetLayoutCreateInfo { SType = StructureType.DescriptorSetLayoutCreateInfo, BindingCount = 2, PBindings = b1 };
+        VulkanContext.Check(_vk.CreateDescriptorSetLayout(_device, in i1, null, out _set1Layout), "set1 layout");
+        var layouts = stackalloc DescriptorSetLayout[2] { _set0Layout, _set1Layout };
+        var push = new PushConstantRange { StageFlags = ShaderStageFlags.VertexBit | ShaderStageFlags.FragmentBit, Offset = 0, Size = 16 };
+        var li = new PipelineLayoutCreateInfo
+        {
+            SType = StructureType.PipelineLayoutCreateInfo, SetLayoutCount = 2, PSetLayouts = layouts, PushConstantRangeCount = 1, PPushConstantRanges = &push,
+        };
+        VulkanContext.Check(_vk.CreatePipelineLayout(_device, in li, null, out _layout), "pipeline layout");
+
+        var si = new SamplerCreateInfo
+        {
+            SType = StructureType.SamplerCreateInfo, MagFilter = Filter.Nearest, MinFilter = Filter.Nearest,
+            AddressModeU = SamplerAddressMode.ClampToEdge, AddressModeV = SamplerAddressMode.ClampToEdge, AddressModeW = SamplerAddressMode.ClampToEdge,
+        };
+        VulkanContext.Check(_vk.CreateSampler(_device, in si, null, out _nearest), "sampler");
+
+        for (int k = 0; k < 3; k++) _pipelines[k] = CreatePipeline((BlendKind)k);
+
+        _slots = new Slot[VulkanContext.FramesInFlight];
+        for (int s = 0; s < _slots.Length; s++) _slots[s] = CreateSlot();
+        CreateWhite();
+    }
+
+    // ================================================================== resources
+    private Slot CreateSlot()
+    {
+        var slot = new Slot();
+        var sizes = stackalloc DescriptorPoolSize[2];
+        sizes[0] = new DescriptorPoolSize { Type = DescriptorType.StorageBuffer, DescriptorCount = 8 };
+        sizes[1] = new DescriptorPoolSize { Type = DescriptorType.CombinedImageSampler, DescriptorCount = 16384 };
+        var pi = new DescriptorPoolCreateInfo { SType = StructureType.DescriptorPoolCreateInfo, MaxSets = 8192, PoolSizeCount = 2, PPoolSizes = sizes };
+        VulkanContext.Check(_vk.CreateDescriptorPool(_device, in pi, null, out slot.Pool), "descriptor pool");
+        return slot;
+    }
+
+    private static void Grow(VulkanContext ctx, ref VkBuffer buf, ref DeviceMemory mem, ref void* ptr, ref ulong cap, ulong need, BufferUsageFlags usage)
+    {
+        if (cap >= need && buf.Handle != 0) return;
+        ulong size = Math.Max(need, Math.Max(cap * 2, 1 << 16));
+        if (buf.Handle != 0)
+        {
+            ctx.Vk.UnmapMemory(ctx.Device, mem);
+            ctx.Vk.DestroyBuffer(ctx.Device, buf, null);
+            ctx.Vk.FreeMemory(ctx.Device, mem, null);
+        }
+        (buf, mem) = ctx.CreateBuffer(size, usage, MemoryPropertyFlags.HostVisibleBit | MemoryPropertyFlags.HostCoherentBit);
+        ptr = ctx.Map(mem);
+        cap = size;
+    }
+
+    private void CreateWhite()
+    {
+        _white = CreateTexture(1, 1);
+        uint px = 0xFFFFFFFF;
+        var (sb, sm) = _ctx.CreateBuffer(4, BufferUsageFlags.TransferSrcBit, MemoryPropertyFlags.HostVisibleBit | MemoryPropertyFlags.HostCoherentBit);
+        *(uint*)_ctx.Map(sm) = px;
+        _ctx.ImmediateSubmit(cmd =>
+        {
+            _ctx.CmdImageBarrier(cmd, _white.Image, ImageLayout.Undefined, ImageLayout.TransferDstOptimal);
+            var copy = new BufferImageCopy { ImageSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1), ImageExtent = new Extent3D(1, 1, 1) };
+            _vk.CmdCopyBufferToImage(cmd, sb, _white.Image, ImageLayout.TransferDstOptimal, 1, &copy);
+            _ctx.CmdImageBarrier(cmd, _white.Image, ImageLayout.TransferDstOptimal, ImageLayout.ShaderReadOnlyOptimal);
+        });
+        _vk.UnmapMemory(_device, sm);
+        _vk.DestroyBuffer(_device, sb, null);
+        _vk.FreeMemory(_device, sm, null);
+    }
+
+    private GpuTexture CreateTexture(int w, int h)
+    {
+        var (img, mem) = _ctx.CreateImage((uint)w, (uint)h, Format.R8G8B8A8Unorm, ImageUsageFlags.SampledBit | ImageUsageFlags.TransferDstBit);
+        return new GpuTexture { Image = img, Memory = mem, View = _ctx.CreateImageView(img, Format.R8G8B8A8Unorm, ImageAspectFlags.ColorBit) };
+    }
+
+    private Target GetTarget(in TargetInfo info)
+    {
+        int scale = ActiveScale;
+        if (_targets.TryGetValue((info.Address, info.Width), out var t) && t.Height >= info.Height && t.Scale == scale)
+        {
+            t.DepthAddress = info.DepthAddress;
+            return t;
+        }
+        if (t != null) DestroyTarget(t);
+        t = new Target { Address = info.Address, Width = info.Width, Height = Math.Max(info.Height, t?.Height ?? 0), Scale = scale, DepthAddress = info.DepthAddress };
+        uint w = (uint)(t.Width * scale), h = (uint)(t.Height * scale);
+        (t.Color, t.ColorMem) = _ctx.CreateImage(w, h, ColorFormat,
+            ImageUsageFlags.ColorAttachmentBit | ImageUsageFlags.TransferSrcBit | ImageUsageFlags.TransferDstBit | ImageUsageFlags.SampledBit);
+        t.ColorView = _ctx.CreateImageView(t.Color, ColorFormat, ImageAspectFlags.ColorBit);
+        (t.Depth, t.DepthMem) = _ctx.CreateImage(w, h, DepthFormat, ImageUsageFlags.DepthStencilAttachmentBit | ImageUsageFlags.TransferDstBit);
+        t.DepthView = _ctx.CreateImageView(t.Depth, DepthFormat, ImageAspectFlags.DepthBit);
+        _targets[(info.Address, info.Width)] = t;
+        return t;
+    }
+
+    private void DestroyTarget(Target t)
+    {
+        _ctx.WaitIdle();
+        _vk.DestroyImageView(_device, t.ColorView, null); _vk.DestroyImage(_device, t.Color, null); _vk.FreeMemory(_device, t.ColorMem, null);
+        _vk.DestroyImageView(_device, t.DepthView, null); _vk.DestroyImage(_device, t.Depth, null); _vk.FreeMemory(_device, t.DepthMem, null);
+        _targets.Remove((t.Address, t.Width));
+    }
+
+    // ================================================================== pipelines
+    private Pipeline CreatePipeline(BlendKind kind)
+    {
+        var entry = (byte*)Marshal.StringToHGlobalAnsi("main");
+        try
+        {
+            var stages = stackalloc PipelineShaderStageCreateInfo[2];
+            stages[0] = new PipelineShaderStageCreateInfo { SType = StructureType.PipelineShaderStageCreateInfo, Stage = ShaderStageFlags.VertexBit, Module = _vert, PName = entry };
+            stages[1] = new PipelineShaderStageCreateInfo { SType = StructureType.PipelineShaderStageCreateInfo, Stage = ShaderStageFlags.FragmentBit, Module = _frag, PName = entry };
+            var binding = new VertexInputBindingDescription { Binding = 0, Stride = (uint)sizeof(GpuVertex), InputRate = VertexInputRate.Vertex };
+            var attrs = stackalloc VertexInputAttributeDescription[6];
+            attrs[0] = new VertexInputAttributeDescription { Location = 0, Binding = 0, Format = Format.R32G32B32Sfloat, Offset = 0 };
+            attrs[1] = new VertexInputAttributeDescription { Location = 1, Binding = 0, Format = Format.R32Uint, Offset = 12 };
+            attrs[2] = new VertexInputAttributeDescription { Location = 2, Binding = 0, Format = Format.R32G32B32A32Sfloat, Offset = 16 };
+            attrs[3] = new VertexInputAttributeDescription { Location = 3, Binding = 0, Format = Format.R32G32Sfloat, Offset = 32 };
+            attrs[4] = new VertexInputAttributeDescription { Location = 4, Binding = 0, Format = Format.R32Sfloat, Offset = 40 };
+            attrs[5] = new VertexInputAttributeDescription { Location = 5, Binding = 0, Format = Format.R32Uint, Offset = 44 };
+            var vi = new PipelineVertexInputStateCreateInfo
+            {
+                SType = StructureType.PipelineVertexInputStateCreateInfo, VertexBindingDescriptionCount = 1, PVertexBindingDescriptions = &binding,
+                VertexAttributeDescriptionCount = 6, PVertexAttributeDescriptions = attrs,
+            };
+            var ia = new PipelineInputAssemblyStateCreateInfo { SType = StructureType.PipelineInputAssemblyStateCreateInfo, Topology = PrimitiveTopology.TriangleList };
+            var vp = new PipelineViewportStateCreateInfo { SType = StructureType.PipelineViewportStateCreateInfo, ViewportCount = 1, ScissorCount = 1 };
+            var rs = new PipelineRasterizationStateCreateInfo
+            {
+                SType = StructureType.PipelineRasterizationStateCreateInfo, PolygonMode = PolygonMode.Fill, CullMode = CullModeFlags.None,
+                FrontFace = FrontFace.CounterClockwise, LineWidth = 1,
+            };
+            var ms = new PipelineMultisampleStateCreateInfo { SType = StructureType.PipelineMultisampleStateCreateInfo, RasterizationSamples = SampleCountFlags.Count1Bit };
+            var ds = new PipelineDepthStencilStateCreateInfo
+            {
+                SType = StructureType.PipelineDepthStencilStateCreateInfo, DepthTestEnable = true, DepthWriteEnable = true, DepthCompareOp = CompareOp.LessOrEqual,
+            };
+            var att = new PipelineColorBlendAttachmentState
+            {
+                ColorWriteMask = ColorComponentFlags.RBit | ColorComponentFlags.GBit | ColorComponentFlags.BBit | ColorComponentFlags.ABit,
+            };
+            switch (kind)
+            {
+                case BlendKind.Alpha:
+                    att.BlendEnable = true;
+                    att.SrcColorBlendFactor = BlendFactor.SrcAlpha; att.DstColorBlendFactor = BlendFactor.OneMinusSrcAlpha; att.ColorBlendOp = BlendOp.Add;
+                    att.SrcAlphaBlendFactor = BlendFactor.One; att.DstAlphaBlendFactor = BlendFactor.Zero; att.AlphaBlendOp = BlendOp.Add;
+                    break;
+                case BlendKind.Additive:
+                    att.BlendEnable = true;
+                    att.SrcColorBlendFactor = BlendFactor.SrcAlpha; att.DstColorBlendFactor = BlendFactor.One; att.ColorBlendOp = BlendOp.Add;
+                    att.SrcAlphaBlendFactor = BlendFactor.Zero; att.DstAlphaBlendFactor = BlendFactor.One; att.AlphaBlendOp = BlendOp.Add;
+                    break;
+            }
+            var cb = new PipelineColorBlendStateCreateInfo { SType = StructureType.PipelineColorBlendStateCreateInfo, AttachmentCount = 1, PAttachments = &att };
+            var dyn = stackalloc DynamicState[7] { DynamicState.Viewport, DynamicState.Scissor, DynamicState.DepthTestEnable, DynamicState.DepthWriteEnable,
+                DynamicState.DepthCompareOp, DynamicState.DepthBiasEnable, DynamicState.DepthBias };
+            var dy = new PipelineDynamicStateCreateInfo { SType = StructureType.PipelineDynamicStateCreateInfo, DynamicStateCount = 7, PDynamicStates = dyn };
+            var colorFormat = ColorFormat;
+            var ri = new PipelineRenderingCreateInfo
+            {
+                SType = StructureType.PipelineRenderingCreateInfo, ColorAttachmentCount = 1, PColorAttachmentFormats = &colorFormat, DepthAttachmentFormat = DepthFormat,
+            };
+            var info = new GraphicsPipelineCreateInfo
+            {
+                SType = StructureType.GraphicsPipelineCreateInfo, PNext = &ri, StageCount = 2, PStages = stages, PVertexInputState = &vi,
+                PInputAssemblyState = &ia, PViewportState = &vp, PRasterizationState = &rs, PMultisampleState = &ms, PDepthStencilState = &ds,
+                PColorBlendState = &cb, PDynamicState = &dy, Layout = _layout,
+            };
+            VulkanContext.Check(_vk.CreateGraphicsPipelines(_device, default, 1, in info, null, out var p), "n64 pipeline");
+            return p;
+        }
+        finally { Marshal.FreeHGlobal((IntPtr)entry); }
+    }
+
+    // ================================================================== state translation
+    private static (uint Flags, BlendKind Blend) BlendFor(in DrawState s)
+    {
+        int cycle = (int)((s.OtherModeH >> 20) & 3);
+        uint ml = s.OtherModeL;
+        if (cycle == 3) return (BfFill, BlendKind.Opaque);
+        uint flags = 0;
+        if ((ml & 3) == 1 || (ml & 3) == 3) flags |= BfAlphaCompare;
+        if (cycle == 2) return (flags | BfCopy, BlendKind.Opaque);
+        uint p0 = (ml >> 30) & 3, a0 = (ml >> 26) & 3, m0 = (ml >> 22) & 3, b0 = (ml >> 18) & 3;
+        uint p1 = (ml >> 28) & 3, a1 = (ml >> 24) & 3, m1 = (ml >> 20) & 3, b1 = (ml >> 16) & 3;
+        uint p = p0, a = a0, m = m0, b = b0;
+        if (cycle == 1)
+        {
+            if (p0 == 3 && m0 == 0) flags |= BfFogCycle;
+            p = p1; a = a1; m = m1; b = b1;
+        }
+        bool forceBlend = (ml & 0x4000) != 0;
+        var blend = BlendKind.Opaque;
+        if (p == 0 && m == 1)
+        {
+            if (b == 0 && (forceBlend || a != 0 || (ml & 0x40) != 0)) blend = BlendKind.Alpha; // 1 - A
+            else if (b == 2) blend = BlendKind.Additive;
+            else if (b == 0 && a == 0) blend = forceBlend ? BlendKind.Alpha : BlendKind.Opaque;
+        }
+        else if (p == 1 && m == 0 && b == 0) blend = BlendKind.Alpha;
+        if (blend == BlendKind.Opaque && (ml & 0x2000) != 0) flags |= BfCvgCutout; // alpha as coverage (cutouts)
+        return (flags, blend);
+    }
+
+    private static GpuState ToGpu(in DrawState s, uint blendFlags, int kind)
+    {
+        var g = new GpuState
+        {
+            Comb0 = (uint)(s.Combine >> 32), Comb1 = (uint)s.Combine, ModeH = s.OtherModeH, ModeL = s.OtherModeL,
+            Prim = s.PrimColor, Env = s.EnvColor, Fog = s.FogColor, Blend = s.BlendColor, Fill = s.FillColor,
+            Geo = s.GeometryMode, BlendFlags = blendFlags, Cycle = (s.OtherModeH >> 20) & 3, Kind = (uint)kind,
+            Misc = new Vector4(s.PrimLodFrac, s.ConvertK.X, s.ConvertK.Y, 0), FogParams = new Vector4(s.Fog, 0, 0),
+        };
+        Tex(s.Tex0, out g.T0a, out g.T0b, out g.T0Mask, out g.T0MaskT, out g.T0Flags, out g.T0Valid);
+        Tex(s.Tex1, out g.T1a, out g.T1b, out g.T1Mask, out g.T1MaskT, out g.T1Flags, out g.T1Valid);
+        return g;
+    }
+
+    private static void Tex(in TextureBinding t, out Vector4 a, out Vector4 b, out int ms, out int mt, out int flags, out int valid)
+    {
+        a = new Vector4(t.Sl, t.Tl, t.ShiftScaleS == 0 ? 1 : t.ShiftScaleS, t.ShiftScaleT == 0 ? 1 : t.ShiftScaleT);
+        b = new Vector4(t.ClampMaxS, t.ClampMaxT, Math.Max(1, t.Width), Math.Max(1, t.Height));
+        ms = t.MaskS; mt = t.MaskT;
+        flags = t.ClampS | (t.ClampT << 1) | (t.MirrorS << 2) | (t.MirrorT << 3);
+        valid = t.TextureId >= 0 ? 1 : 0;
+    }
+
+    // ================================================================== rendering
+    /// <summary>Renders a recorded frame into its GPU targets with the given matrices (same count as
+    /// frame.Matrices; interpolated or not). Records into the frame's command buffer.</summary>
+    public void Render(VulkanFrame vf, DrawFrame frame, ReadOnlySpan<MatrixPair> matrices)
+    {
+        _renderNumber++;
+        var slot = _slots[vf.FrameIndex];
+        var cmd = vf.CommandBuffer;
+        foreach (var d in slot.DeferredDelete) DestroyTexture(d);
+        slot.DeferredDelete.Clear();
+        _vk.ResetDescriptorPool(_device, slot.Pool, 0);
+
+        int scale = ResolutionScale > 0 ? ResolutionScale : Math.Clamp((int)vf.Extent.Height / 240, 1, 8);
+        ActiveScale = scale;
+
+        // Upload geometry, matrices and states.
+        var verts = CollectionsMarshal.AsSpan(frame.Vertices);
+        ulong vbytes = (ulong)(Math.Max(1, verts.Length) * sizeof(GpuVertex));
+        Grow(_ctx, ref slot.Vertices, ref slot.VerticesMem, ref slot.VerticesPtr, ref slot.VerticesCap, vbytes, BufferUsageFlags.VertexBufferBit);
+        verts.CopyTo(new Span<GpuVertex>(slot.VerticesPtr, verts.Length));
+
+        ulong mbytes = (ulong)(Math.Max(1, matrices.Length) * sizeof(GpuMatrix));
+        Grow(_ctx, ref slot.Matrices, ref slot.MatricesMem, ref slot.MatricesPtr, ref slot.MatricesCap, mbytes, BufferUsageFlags.StorageBufferBit);
+        var gm = new Span<GpuMatrix>(slot.MatricesPtr, matrices.Length);
+        for (int i = 0; i < matrices.Length; i++)
+            gm[i] = new GpuMatrix { Mv = matrices[i].ModelView, Proj = matrices[i].Projection, VpScale = matrices[i].VpScale, VpTrans = matrices[i].VpTrans };
+
+        int stateCount = frame.States.Count;
+        ulong sbytes = (ulong)(Math.Max(1, stateCount) * sizeof(GpuState));
+        Grow(_ctx, ref slot.States, ref slot.StatesMem, ref slot.StatesPtr, ref slot.StatesCap, sbytes, BufferUsageFlags.StorageBufferBit);
+        var gs = new Span<GpuState>(slot.StatesPtr, stateCount);
+        var blends = new BlendKind[stateCount];
+        for (int i = 0; i < stateCount; i++)
+        {
+            var st = frame.States[i];
+            var (flags, blend) = BlendFor(st);
+            blends[i] = blend;
+            gs[i] = ToGpu(st, flags, 0);
+        }
+        foreach (var call in frame.Calls)
+            if (call.Kind == DrawKind.FillRect) { gs[call.StateIndex].BlendFlags |= BfFill; gs[call.StateIndex].Fill = frame.Vertices.Count > call.FirstVertex ? frame.Vertices[call.FirstVertex].Color : gs[call.StateIndex].Fill; }
+
+        // Set 0: matrices + states (rebuilt every render; buffers may have grown).
+        var l0 = _set0Layout;
+        var a0 = new DescriptorSetAllocateInfo { SType = StructureType.DescriptorSetAllocateInfo, DescriptorPool = slot.Pool, DescriptorSetCount = 1, PSetLayouts = &l0 };
+        VulkanContext.Check(_vk.AllocateDescriptorSets(_device, in a0, out slot.Set0), "set0");
+        var bi = stackalloc DescriptorBufferInfo[2];
+        bi[0] = new DescriptorBufferInfo { Buffer = slot.Matrices, Offset = 0, Range = mbytes };
+        bi[1] = new DescriptorBufferInfo { Buffer = slot.States, Offset = 0, Range = sbytes };
+        var w = stackalloc WriteDescriptorSet[2];
+        w[0] = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = slot.Set0, DstBinding = 0, DescriptorCount = 1, DescriptorType = DescriptorType.StorageBuffer, PBufferInfo = &bi[0] };
+        w[1] = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = slot.Set0, DstBinding = 1, DescriptorCount = 1, DescriptorType = DescriptorType.StorageBuffer, PBufferInfo = &bi[1] };
+        _vk.UpdateDescriptorSets(_device, 2, w, 0, null);
+
+        UploadTextures(cmd, slot, frame);
+
+        // Draw.
+        Target? current = null;
+        var vb = slot.Vertices; ulong vbOffset = 0;
+        var set1Cache = new Dictionary<(int, int), DescriptorSet>();
+        var pushData = stackalloc float[4];
+        foreach (var call in frame.Calls)
+        {
+            var info = frame.Targets[call.Target];
+            if (call.Kind == DrawKind.ClearDepth)
+            {
+                foreach (var t in _targets.Values)
+                    if (t.DepthAddress == info.Address && t.Address != info.Address)
+                    {
+                        if (ReferenceEquals(t, current)) ClearDepthInPass(cmd, t);
+                        else t.PendingDepthClear = true;
+                    }
+                continue;
+            }
+            if (call.VertexCount == 0) continue;
+            var target = GetTarget(info);
+            target.LastUsed = _renderNumber;
+            if (!ReferenceEquals(target, current))
+            {
+                if (current != null) _vk.CmdEndRendering(cmd);
+                BeginTarget(cmd, target);
+                current = target;
+                _vk.CmdBindVertexBuffers(cmd, 0, 1, in vb, in vbOffset);
+                var s0 = slot.Set0;
+                _vk.CmdBindDescriptorSets(cmd, PipelineBindPoint.Graphics, _layout, 0, 1, &s0, 0, null);
+            }
+            var state = frame.States[call.StateIndex];
+            var blend = call.Kind == DrawKind.FillRect ? BlendKind.Opaque : blends[call.StateIndex];
+            _vk.CmdBindPipeline(cmd, PipelineBindPoint.Graphics, _pipelines[(int)blend]);
+            bool depthTest = call.DepthTest && call.Kind == DrawKind.Triangles;
+            _vk.CmdSetDepthTestEnable(cmd, depthTest);
+            _vk.CmdSetDepthWriteEnable(cmd, call.DepthWrite && call.Kind == DrawKind.Triangles);
+            _vk.CmdSetDepthCompareOp(cmd, CompareOp.LessOrEqual);
+            _vk.CmdSetDepthBiasEnable(cmd, call.Decal);
+            _vk.CmdSetDepthBias(cmd, call.Decal ? -2f : 0f, 0, call.Decal ? -2f : 0f);
+            int sc = target.Scale;
+            var scis = state.Scissor;
+            if (scis.Z <= scis.X || scis.W <= scis.Y) scis = new Vector4(0, 0, target.Width, target.Height);
+            int sx = Math.Clamp((int)(scis.X * sc), 0, target.Width * sc), sy = Math.Clamp((int)(scis.Y * sc), 0, target.Height * sc);
+            int ex = Math.Clamp((int)MathF.Ceiling(scis.Z * sc), sx, target.Width * sc), ey = Math.Clamp((int)MathF.Ceiling(scis.W * sc), sy, target.Height * sc);
+            var rect = new Rect2D(new Offset2D(sx, sy), new Extent2D((uint)(ex - sx), (uint)(ey - sy)));
+            _vk.CmdSetScissor(cmd, 0, 1, in rect);
+            var key = (state.Tex0.TextureId, state.Tex1.TextureId);
+            if (!set1Cache.TryGetValue(key, out var set1)) set1Cache[key] = set1 = TextureSet(slot, frame, key.Item1, key.Item2);
+            _vk.CmdBindDescriptorSets(cmd, PipelineBindPoint.Graphics, _layout, 1, 1, &set1, 0, null);
+            ((uint*)pushData)[0] = (uint)call.StateIndex;
+            ((uint*)pushData)[1] = 0;
+            pushData[2] = target.Width; pushData[3] = target.Height;
+            _vk.CmdPushConstants(cmd, _layout, ShaderStageFlags.VertexBit | ShaderStageFlags.FragmentBit, 0, 16, pushData);
+            _vk.CmdDraw(cmd, (uint)call.VertexCount, 1, (uint)call.FirstVertex, 0);
+        }
+        if (current != null) _vk.CmdEndRendering(cmd);
+    }
+
+    private void ClearDepthInPass(CommandBuffer cmd, Target t)
+    {
+        var att = new ClearAttachment { AspectMask = ImageAspectFlags.DepthBit, ClearValue = new ClearValue(depthStencil: new ClearDepthStencilValue(1, 0)) };
+        var rect = new ClearRect(new Rect2D(new Offset2D(0, 0), new Extent2D((uint)(t.Width * t.Scale), (uint)(t.Height * t.Scale))), 0, 1);
+        _vk.CmdClearAttachments(cmd, 1, &att, 1, &rect);
+    }
+
+    private void BeginTarget(CommandBuffer cmd, Target t)
+    {
+        if (t.ColorLayout != ImageLayout.ColorAttachmentOptimal)
+        {
+            _ctx.CmdImageBarrier(cmd, t.Color, t.ColorLayout, ImageLayout.ColorAttachmentOptimal);
+            t.ColorLayout = ImageLayout.ColorAttachmentOptimal;
+        }
+        if (t.DepthLayout != ImageLayout.DepthAttachmentOptimal)
+        {
+            _ctx.CmdImageBarrier(cmd, t.Depth, t.DepthLayout, ImageLayout.DepthAttachmentOptimal, ImageAspectFlags.DepthBit);
+            t.DepthLayout = ImageLayout.DepthAttachmentOptimal;
+        }
+        var color = new RenderingAttachmentInfo
+        {
+            SType = StructureType.RenderingAttachmentInfo, ImageView = t.ColorView, ImageLayout = ImageLayout.ColorAttachmentOptimal,
+            LoadOp = t.Fresh ? AttachmentLoadOp.Clear : AttachmentLoadOp.Load, StoreOp = AttachmentStoreOp.Store,
+            ClearValue = new ClearValue(new ClearColorValue(0, 0, 0, 1)),
+        };
+        var depth = new RenderingAttachmentInfo
+        {
+            SType = StructureType.RenderingAttachmentInfo, ImageView = t.DepthView, ImageLayout = ImageLayout.DepthAttachmentOptimal,
+            LoadOp = t.PendingDepthClear || t.Fresh ? AttachmentLoadOp.Clear : AttachmentLoadOp.Load, StoreOp = AttachmentStoreOp.Store,
+            ClearValue = new ClearValue(depthStencil: new ClearDepthStencilValue(1, 0)),
+        };
+        t.Fresh = false;
+        t.PendingDepthClear = false;
+        var extent = new Extent2D((uint)(t.Width * t.Scale), (uint)(t.Height * t.Scale));
+        var ri = new RenderingInfo
+        {
+            SType = StructureType.RenderingInfo, RenderArea = new Rect2D(new Offset2D(0, 0), extent), LayerCount = 1,
+            ColorAttachmentCount = 1, PColorAttachments = &color, PDepthAttachment = &depth,
+        };
+        _vk.CmdBeginRendering(cmd, in ri);
+        var viewport = new Viewport(0, 0, extent.Width, extent.Height, 0, 1);
+        _vk.CmdSetViewport(cmd, 0, 1, in viewport);
+    }
+
+    private DescriptorSet TextureSet(Slot slot, DrawFrame frame, int t0, int t1)
+    {
+        var l1 = _set1Layout;
+        var ai = new DescriptorSetAllocateInfo { SType = StructureType.DescriptorSetAllocateInfo, DescriptorPool = slot.Pool, DescriptorSetCount = 1, PSetLayouts = &l1 };
+        VulkanContext.Check(_vk.AllocateDescriptorSets(_device, in ai, out var set), "set1");
+        var ii = stackalloc DescriptorImageInfo[2];
+        ii[0] = new DescriptorImageInfo { Sampler = _nearest, ImageView = ViewFor(frame, t0), ImageLayout = ImageLayout.ShaderReadOnlyOptimal };
+        ii[1] = new DescriptorImageInfo { Sampler = _nearest, ImageView = ViewFor(frame, t1), ImageLayout = ImageLayout.ShaderReadOnlyOptimal };
+        var w = stackalloc WriteDescriptorSet[2];
+        w[0] = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = set, DstBinding = 0, DescriptorCount = 1, DescriptorType = DescriptorType.CombinedImageSampler, PImageInfo = &ii[0] };
+        w[1] = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = set, DstBinding = 1, DescriptorCount = 1, DescriptorType = DescriptorType.CombinedImageSampler, PImageInfo = &ii[1] };
+        _vk.UpdateDescriptorSets(_device, 2, w, 0, null);
+        return set;
+    }
+
+    private ImageView ViewFor(DrawFrame frame, int id)
+    {
+        if (id < 0 || id >= frame.Textures.Count) return _white.View;
+        return _textures.TryGetValue(frame.Textures[id].Hash, out var t) ? t.View : _white.View;
+    }
+
+    private void UploadTextures(CommandBuffer cmd, Slot slot, DrawFrame frame)
+    {
+        ulong need = 0;
+        foreach (var tex in frame.Textures)
+            if (!_textures.ContainsKey(tex.Hash)) need += (ulong)tex.Rgba.Length;
+        foreach (var tex in frame.Textures)
+            if (_textures.TryGetValue(tex.Hash, out var existing)) existing.LastUsed = _renderNumber;
+        if (need > 0)
+        {
+            Grow(_ctx, ref slot.Staging, ref slot.StagingMem, ref slot.StagingPtr, ref slot.StagingCap, need, BufferUsageFlags.TransferSrcBit);
+            ulong offset = 0;
+            foreach (var tex in frame.Textures)
+            {
+                if (_textures.ContainsKey(tex.Hash)) continue;
+                var g = CreateTexture(tex.Width, tex.Height);
+                g.LastUsed = _renderNumber;
+                _textures[tex.Hash] = g;
+                tex.Rgba.CopyTo(new Span<byte>((byte*)slot.StagingPtr + offset, tex.Rgba.Length));
+                _ctx.CmdImageBarrier(cmd, g.Image, ImageLayout.Undefined, ImageLayout.TransferDstOptimal);
+                var copy = new BufferImageCopy
+                {
+                    BufferOffset = offset, ImageSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
+                    ImageExtent = new Extent3D((uint)tex.Width, (uint)tex.Height, 1),
+                };
+                _vk.CmdCopyBufferToImage(cmd, slot.Staging, g.Image, ImageLayout.TransferDstOptimal, 1, &copy);
+                _ctx.CmdImageBarrier(cmd, g.Image, ImageLayout.TransferDstOptimal, ImageLayout.ShaderReadOnlyOptimal);
+                offset += (ulong)tex.Rgba.Length;
+                offset = (offset + 15) & ~15UL;
+            }
+        }
+        // Evict textures unused for a while (their last use was at least a full frame-in-flight cycle ago).
+        if (_textures.Count > 3000)
+        {
+            foreach (var (hash, t) in _textures.Where(kv => _renderNumber - kv.Value.LastUsed > 600).ToList())
+            {
+                _textures.Remove(hash);
+                slot.DeferredDelete.Add(t);
+            }
+        }
+    }
+
+    private void DestroyTexture(GpuTexture t)
+    {
+        _vk.DestroyImageView(_device, t.View, null);
+        _vk.DestroyImage(_device, t.Image, null);
+        _vk.FreeMemory(_device, t.Memory, null);
+    }
+
+    /// <summary>The GPU target for an N64 framebuffer address (the one the VI shows), if it was ever drawn.</summary>
+    public bool HasTarget(uint address, int width) => FindTarget(address, width) != null;
+
+    private Target? FindTarget(uint viOrigin, int width)
+    {
+        Target? best = null;
+        foreach (var t in _targets.Values)
+        {
+            if (t.Fresh) continue;
+            uint size = (uint)(t.Width * t.Height * 2);
+            if (viOrigin >= t.Address && viOrigin < t.Address + size + 0x2000 && (width == 0 || t.Width == width))
+                if (best == null || t.Address > best.Address) best = t;
+        }
+        return best;
+    }
+
+    /// <summary>Blits the target holding <paramref name="viOrigin"/> to the swapchain image, letterboxed to 4:3
+    /// (or <paramref name="aspect"/>). Returns false when there is nothing to show yet.</summary>
+    public bool Present(VulkanFrame vf, uint viOrigin, int width, float aspect = 4f / 3f)
+    {
+        var t = FindTarget(viOrigin, width);
+        if (t == null) return false;
+        var cmd = vf.CommandBuffer;
+        _ctx.CmdImageBarrier(cmd, t.Color, t.ColorLayout, ImageLayout.TransferSrcOptimal);
+        t.ColorLayout = ImageLayout.TransferSrcOptimal;
+        _ctx.Transition(vf, ImageLayout.TransferDstOptimal);
+        float ew = vf.Extent.Width, eh = vf.Extent.Height;
+        float w = Math.Min(ew, eh * aspect), h = w / aspect;
+        int x0 = (int)((ew - w) / 2), y0 = (int)((eh - h) / 2);
+        var blit = new ImageBlit
+        {
+            SrcSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
+            DstSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
+        };
+        blit.SrcOffsets[0] = new Offset3D(0, 0, 0);
+        blit.SrcOffsets[1] = new Offset3D(t.Width * t.Scale, Math.Min(t.Height, 240) * t.Scale, 1);
+        blit.DstOffsets[0] = new Offset3D(x0, y0, 0);
+        blit.DstOffsets[1] = new Offset3D(x0 + (int)w, y0 + (int)h, 1);
+        _vk.CmdBlitImage(cmd, t.Color, ImageLayout.TransferSrcOptimal, vf.Image, ImageLayout.TransferDstOptimal, 1, &blit, Filter.Linear);
+        _ctx.Transition(vf, ImageLayout.ColorAttachmentOptimal);
+        return true;
+    }
+
+    public void Dispose()
+    {
+        _ctx.WaitIdle();
+        foreach (var t in _targets.Values.ToList()) DestroyTarget(t);
+        foreach (var t in _textures.Values) DestroyTexture(t);
+        DestroyTexture(_white);
+        foreach (var s in _slots)
+        {
+            foreach (var d in s.DeferredDelete) DestroyTexture(d);
+            void Free(VkBuffer b, DeviceMemory m) { if (b.Handle != 0) { _vk.UnmapMemory(_device, m); _vk.DestroyBuffer(_device, b, null); _vk.FreeMemory(_device, m, null); } }
+            Free(s.Vertices, s.VerticesMem); Free(s.Matrices, s.MatricesMem); Free(s.States, s.StatesMem); Free(s.Staging, s.StagingMem);
+            _vk.DestroyDescriptorPool(_device, s.Pool, null);
+        }
+        foreach (var p in _pipelines) _vk.DestroyPipeline(_device, p, null);
+        _vk.DestroySampler(_device, _nearest, null);
+        _vk.DestroyPipelineLayout(_device, _layout, null);
+        _vk.DestroyDescriptorSetLayout(_device, _set0Layout, null);
+        _vk.DestroyDescriptorSetLayout(_device, _set1Layout, null);
+        _vk.DestroyShaderModule(_device, _vert, null);
+        _vk.DestroyShaderModule(_device, _frag, null);
+    }
+}
