@@ -153,6 +153,7 @@ public static class GamePlayer
         // Frames replaced by a newer one before they were drawn still get drawn (offscreen), in order.
         var pendingFrames = new List<DrawFrame>();
         long lastDrawnTask = -1;
+        bool noWideCull = Environment.GetEnvironmentVariable("ZELDA64_NO_WIDE_CULL") == "1"; // compare against the 4:3 actor culling
         uint lastExtentHeight = 0;
         string? dumpTargetAt = null;
         uint[] dumpTargets = Environment.GetEnvironmentVariable("ZELDA64_DUMP_TARGET") is { } dt ? dt.Split(',').Select(x => Convert.ToUInt32(x, 16)).ToArray() : [];
@@ -343,6 +344,7 @@ public static class GamePlayer
                 renderer.WideAspect = settings.Widescreen ? (float)vf.Extent.Width / Math.Max(1, vf.Extent.Height) : 0;
                 gfx.WideClipX = renderer.PadFor(320) > 0 ? Math.Min(renderer.WideAspect, 32f / 9f) * 0.75f : 1;
                 gfx.CullMargin = interpolate ? 1.5f : 1f;
+                hooks.WideFactor = renderer.PadFor(320) > 0 && !noWideCull ? Math.Min(renderer.WideAspect, 32f / 9f) * 0.75f : 1f;
                 foreach (var pf in pendingFrames) renderer.RenderOffscreen(pf, vf.Extent.Height);
                 pendingFrames.Clear();
                 var frame = interp.Current;
@@ -427,7 +429,7 @@ public static class GamePlayer
             if (clock.Elapsed.TotalSeconds - lastHeartbeat >= 10)
             {
                 lastHeartbeat = clock.Elapsed.TotalSeconds;
-                Log.Info($"heartbeat: field {machine.Fields}, {framesRendered} frames rendered, menu {(menu.Open ? "open" : "closed")}, gameMode {hooks.GameMode}, cutscene {hooks.CutsceneState}, pc {machine.Cpu.Pc:X8}");
+                Log.Info($"heartbeat: field {machine.Fields}, actor culling tests {hooks.CullingTests}, {framesRendered} frames rendered, menu {(menu.Open ? "open" : "closed")}, gameMode {hooks.GameMode}, cutscene {hooks.CutsceneState}, pc {machine.Cpu.Pc:X8}");
             }
             if (opt.ExitAfterFields > 0 && machine.Fields >= opt.ExitAfterFields && captures.Count == 0) break;
             // With V-Sync on at the display's own rate, presenting already paces each frame; waiting as well drops frames.
@@ -436,6 +438,7 @@ public static class GamePlayer
         }
         if (machine.Cart.SaveDirty) WriteSave(savePath, machine.Cart.Save);
         Log.Info($"Gameplay reached: {(hooks.InGameplay ? $"yes, at field {hooks.GameplayStartedField}" : "no")}; gameMode now {hooks.GameMode}");
+        Log.Info($"actor culling tests: {hooks.CullingTests}, widescreen factor {hooks.WideFactor:F2}");
         Log.Info($"Exit at field {machine.Fields}, {framesRendered} frames rendered, cpu {cpuTime.Elapsed.TotalSeconds:F1} s");
         return 0;
     }

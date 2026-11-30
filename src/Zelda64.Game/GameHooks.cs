@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using N64;
 using Zelda64.Platform;
 
@@ -80,10 +81,37 @@ public sealed class GameHooks
         0 => "normal", 1 => "title screen", 2 => "file select", 3 => "end credits", 4 => "owl save", _ => "?",
     };
 
+    /// <summary>Widescreen: how much wider than 4:3 the view is (1 = off). Actors are culled against that wider
+    /// view so they don't pop in at the side edges.</summary>
+    public float WideFactor { get; set; } = 1;
+    /// <summary>Calls of the actor culling test seen (diagnostics).</summary>
+    public long CullingTests { get; private set; }
+
+    /// <summary>Actor_CullingVolumeTest(play, actor, Vec3f* projPos, f32 projW) of the retail games.</summary>
+    public uint ActorCullingVolumeTest => _game.Id == "oot" ? 0x800249DCu : 0x800BA2FCu;
+
     public GameHooks(GameInfo game, Machine m)
     {
         _game = game;
         _m = m;
+        _handlers[ActorCullingVolumeTest] = cpu =>
+        {
+            CullingTests++;
+            if (WideFactor <= 1.001f) return;
+            // The test compares the projected x against the view edge. Hand it a copy of the projected position
+            // with x shrunk by the widescreen factor (the game's own data is left alone): the copy lives in free
+            // stack space well below the caller's frame (the function is a leaf with a small frame).
+            uint src = (uint)cpu.Gpr[6], sp = (uint)cpu.Gpr[29];
+            if ((src & 0xFF000000) != 0x80000000 || (sp & 0xFF000000) != 0x80000000) return;
+            uint copy = (sp - 0x400) & ~0xFu;
+            var ram = _m.Rdram;
+            uint s = src & 0x7FFFFF, d = copy & 0x7FFFFF;
+            if (s + 12 > ram.Length || d + 12 > ram.Length) return;
+            float x = BinaryPrimitives.ReadSingleBigEndian(ram.AsSpan((int)s));
+            BinaryPrimitives.WriteSingleBigEndian(ram.AsSpan((int)d), x / WideFactor);
+            ram.AsSpan((int)s + 4, 8).CopyTo(ram.AsSpan((int)d + 4));
+            cpu.Gpr[6] = (ulong)(long)(int)copy;
+        };
         _handlers[PlayInit] = cpu =>
         {
             PlayInits++;
