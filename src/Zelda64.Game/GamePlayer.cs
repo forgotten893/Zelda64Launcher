@@ -129,6 +129,7 @@ public static class GamePlayer
         gfx.AudioTask = audioHle.Run;
         using var audioOut = opt.Benchmark ? null : new AudioOutput(32000);
         short[] audioTmp = new short[8192];
+        int audioPeak = 0; long audioSamples = 0;
         int audioRate = 0;
         machine.AudioBuffer += (data, freq) =>
         {
@@ -137,7 +138,8 @@ public static class GamePlayer
             if (audioOut.QueuedMs > 200) return; // fell behind (e.g. after a pause): drop rather than lag
             var span = data.Span;
             int n = Math.Min(span.Length / 2, audioTmp.Length);
-            for (int i = 0; i < n; i++) audioTmp[i] = (short)(span[i * 2] << 8 | span[i * 2 + 1]);
+            for (int i = 0; i < n; i++) { audioTmp[i] = (short)(span[i * 2] << 8 | span[i * 2 + 1]); audioPeak = Math.Max(audioPeak, Math.Abs((int)audioTmp[i])); }
+            audioSamples += n;
             audioOut.Queue(audioTmp.AsSpan(0, n));
         };
         gfx.FrameRecorded += f => interp.Push(f, machine.Fields);
@@ -177,6 +179,8 @@ public static class GamePlayer
         using var sheet = sheetEvery > 0 ? new ContactSheet(captureDir, game.Id + (hackId != null ? "-" + hackId : "")) : null;
         var cpuTime = new Stopwatch();
         double lastHeartbeat = 0;
+        long fpsFrames = 0; double fpsTime = 0;
+        fieldsAtStart = machine.Fields; // a loaded state starts mid-game
         var ui = new UiInput(input);
         using var menu = new InGameMenu(settings);
         using var compositor = new UiCompositor(vk);
@@ -259,7 +263,8 @@ public static class GamePlayer
                 cpuTime.Stop();
                 ran++;
             }
-            if (machine.Fields < due - 8) { fieldsAtStart = machine.Fields; emuStart = now; } // fell far behind: resync
+            // Fell far behind, or the machine jumped ahead (a loaded save state): restart the wall-clock schedule.
+            if (machine.Fields < due - 8 || machine.Fields > due + 8) { fieldsAtStart = machine.Fields; emuStart = now; }
 
             // Fractional position between fields drives interpolation at output rates above 60 Hz.
             double fieldPhase = opt.Benchmark ? 1 : Math.Clamp((now - emuStart) * 60.0 - (machine.Fields - fieldsAtStart) + 1, 0, 1);
@@ -320,16 +325,24 @@ public static class GamePlayer
                 Log.Info($"field {machine.Fields}: player {(hooks.PlayerHasControl ? "HAS CONTROL" : "no control")}, cutscene {hooks.CutsceneState}, " +
                          $"Link at {hooks.PlayerPosition?.ToString("F0") ?? "-"}, entrance 0x{hooks.Entrance:X4}");
             if (machine.Fields % 600 == 0 && ran > 0)
-                Log.Info($"field {machine.Fields}: {pacer.MeasuredFps:F1} fps out, cpu {cpuTime.Elapsed.TotalMilliseconds / Math.Max(1, machine.Fields):F2} ms/field, " +
+            {
+                double tNow = clock.Elapsed.TotalSeconds;
+                double fpsOut = (framesRendered - fpsFrames) / Math.Max(0.001, tNow - fpsTime);
+                fpsFrames = framesRendered; fpsTime = tNow;
+                if (audioOut != null) { Log.Info($"audio: {audioSamples / 2} frames at {audioRate} Hz, peak {audioPeak}, queued {audioOut.QueuedMs:F0} ms, underruns {audioOut.Underruns}, alist tasks {audioHle.TasksRun}"); audioPeak = 0; }
+                Log.Info($"field {machine.Fields}: {fpsOut:F1} fps out, cpu {cpuTime.Elapsed.TotalMilliseconds / Math.Max(1, machine.Fields):F2} ms/field, " +
                          $"gfx tasks {gfx.TaskNumber}, ucode {string.Join(" | ", gfx.MicrocodeNames.Values.Distinct())}; " +
                          $"interpolation {(interpolate ? "on" : "off")}: {interp.PairsMatched}/{interp.PairsSeen} matrices matched, {interp.Cuts}/{interp.FramesPushed} frames cut, game frame every {interp.Interval} fields");
+            }
             if (clock.Elapsed.TotalSeconds - lastHeartbeat >= 10)
             {
                 lastHeartbeat = clock.Elapsed.TotalSeconds;
                 Log.Info($"heartbeat: field {machine.Fields}, {framesRendered} frames rendered, menu {(menu.Open ? "open" : "closed")}, gameMode {hooks.GameMode}, cutscene {hooks.CutsceneState}, pc {machine.Cpu.Pc:X8}");
             }
             if (opt.ExitAfterFields > 0 && machine.Fields >= opt.ExitAfterFields && captures.Count == 0) break;
-            if (!opt.Benchmark) pacer.Wait();
+            // With V-Sync on at the display's own rate, presenting already paces each frame; waiting as well drops frames.
+            bool vsyncPaces = settings.VSync && Math.Abs(outputHz - window.RefreshRate) < 1.5;
+            if (!opt.Benchmark && !vsyncPaces) pacer.Wait();
         }
         if (machine.Cart.SaveDirty) WriteSave(savePath, machine.Cart.Save);
         Log.Info($"Gameplay reached: {(hooks.InGameplay ? $"yes, at field {hooks.GameplayStartedField}" : "no")}; gameMode now {hooks.GameMode}");

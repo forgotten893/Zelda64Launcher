@@ -27,6 +27,7 @@ layout(location = 5) in uint inFlags;
 
 layout(location = 0) out vec4 outShade;
 layout(location = 1) out vec2 outSt;
+layout(location = 2) out vec2 outClipZW; // clip-space z, w: fog is computed per pixel from their ratio
 
 const uint G_FOG = 0x10000u;
 
@@ -44,14 +45,9 @@ void main() {
         float y = clip.w * m.vpTrans.y - clip.y * m.vpScale.y;
         float z = (clip.z * m.vpScale.z + clip.w * m.vpTrans.z) / 1023.0;
         gl_Position = vec4(x * 2.0 / pc.targetSize.x - clip.w, y * 2.0 / pc.targetSize.y - clip.w, z, clip.w);
-        if ((s.flags.x & G_FOG) != 0u) {
-            // Fog replaces shade alpha, as on the RSP.
-            float w = abs(clip.w) < 1e-6 ? 1e-6 : clip.w;
-            float f = (clip.z / w) * s.fogParams.x + s.fogParams.y;
-            if (clip.w < 0.0) f = 255.0;
-            shade.a = clamp(f, 0.0, 255.0) / 255.0;
-        }
+        outClipZW = clip.zw;
     }
+    if ((inFlags & 1u) != 0u) outClipZW = vec2(0.0, 1.0);
     outShade = shade;
     outSt = inSt;
 }

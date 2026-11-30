@@ -18,6 +18,7 @@ layout(push_constant) uniform Push { uint stateIndex; uint pad0; vec2 targetSize
 
 layout(location = 0) in vec4 inShade;
 layout(location = 1) in vec2 inSt;
+layout(location = 2) in vec2 inClipZW;
 layout(location = 0) out vec4 outColor;
 
 // blend flags (flags.y)
@@ -127,6 +128,13 @@ void main() {
     State s = states[pc.stateIndex];
     uint blendFlags = s.flags.y;
     if ((blendFlags & BF_FILL) != 0u) { outColor = s.fill; return; }
+    // Fog (G_FOG) replaces shade alpha, as on the RSP; computed per pixel from the true depth so triangles that
+    // cross the near plane fog correctly.
+    vec4 shade = inShade;
+    if ((s.flags.x & 0x10000u) != 0u) {
+        float w = max(inClipZW.y, 1e-4);
+        shade.a = clamp((inClipZW.x / w) * s.fogParams.x + s.fogParams.y, 0.0, 255.0) / 255.0;
+    }
     bool bilinear = ((s.combineModes.z >> 12) & 3u) != 0u;
     vec4 t0 = sampleTile(tex0, s.t0a, s.t0b, s.t0c, inSt, bilinear);
     vec4 t1 = s.t1c.w != 0 ? sampleTile(tex1, s.t1a, s.t1b, s.t1c, inSt, bilinear) : t0;
@@ -134,11 +142,11 @@ void main() {
     if ((blendFlags & BF_COPY) != 0u) {
         color = t0;
     } else {
-        vec4 c0 = combineCycle(s.combineModes.x, s.combineModes.y, 0, vec4(0.0), t0, t1, s, inShade);
-        color = s.flags.z == 1u ? combineCycle(s.combineModes.x, s.combineModes.y, 1, c0, t0, t1, s, inShade) : c0;
+        vec4 c0 = combineCycle(s.combineModes.x, s.combineModes.y, 0, vec4(0.0), t0, t1, s, shade);
+        color = s.flags.z == 1u ? combineCycle(s.combineModes.x, s.combineModes.y, 1, c0, t0, t1, s, shade) : c0;
     }
     if ((blendFlags & BF_ALPHA_COMPARE) != 0u && color.a < max(s.blendColor.a, 1.0 / 255.0)) discard;
     if ((blendFlags & BF_CVG_CUTOUT) != 0u && color.a < 0.5) discard;
-    if ((blendFlags & BF_FOG_CYCLE) != 0u) color.rgb = mix(color.rgb, s.fogColor.rgb, inShade.a);
+    if ((blendFlags & BF_FOG_CYCLE) != 0u) color.rgb = mix(color.rgb, s.fogColor.rgb, shade.a);
     outColor = color;
 }
