@@ -59,5 +59,9 @@ The players accept `--capture`, `--capture-every`, `--sheet-every`, `--press fie
 from logs and captured frames; the launcher accepts `--install-hack <oot|mm> <file.bps>...` and a UI `--script`.
 Logs are in `%LOCALAPPDATA%\Zelda64Launcher\logs`.
 
+Unit tests: `dotnet test tests\Zelda64.Rom.Tests`. Tests against real ROMs/patches run when these point at your own
+files (they skip otherwise): `ZELDA64_TEST_BASE` (clean USA ROMs), `ZELDA64_TEST_PATCHES` (.bps files),
+`ZELDA64_TEST_PREPATCHED` (already-patched ROMs), `ZELDA64_TEST_OTHER` (other dumps).
+
 This project was written with AI assistance (Claude). It is not affiliated with or endorsed by Nintendo or by the
 authors of any project it learned from.

@@ -45,8 +45,8 @@ public class RomStructureTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(@"F:\Rom Hacks\_base\Legend of Zelda, The - Ocarina of Time (USA).z64", 0x7430, 1510)]
-    [InlineData(@"F:\Rom Hacks\_base\Legend of Zelda, The - Majora's Mask (USA).z64", 0x1A500, 1552)]
+    [InlineData(@"{base}\Legend of Zelda, The - Ocarina of Time (USA).z64", 0x7430, 1510)]
+    [InlineData(@"{base}\Legend of Zelda, The - Majora's Mask (USA).z64", 0x1A500, 1552)]
     public void DmaTable_ParsesBaseRoms_AndAllCompressedFilesDecompress(string path, int offset, int count)
     {
         byte[] rom = TestData.LoadOrSkip(path);
@@ -72,8 +72,8 @@ public class RomStructureTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(@"F:\Rom Hacks\_base\Legend of Zelda, The - Ocarina of Time (USA).z64", "RSP Gfx ucode F3DZEX.NoN  fifo 2.06H")]
-    [InlineData(@"F:\Rom Hacks\_base\Legend of Zelda, The - Majora's Mask (USA).z64", "RSP Gfx ucode F3DZEX.NoN  fifo 2.08")]
+    [InlineData(@"{base}\Legend of Zelda, The - Ocarina of Time (USA).z64", "RSP Gfx ucode F3DZEX.NoN  fifo 2.06H")]
+    [InlineData(@"{base}\Legend of Zelda, The - Majora's Mask (USA).z64", "RSP Gfx ucode F3DZEX.NoN  fifo 2.08")]
     public void Microcode_FoundInBaseRoms(string path, string expectedPrefix)
     {
         byte[] rom = TestData.LoadOrSkip(path);
@@ -101,7 +101,7 @@ public class RomStructureTests(ITestOutputHelper output)
     public void DmaTable_FoundInHackWithNonStandardMakerom()
     {
         // Don't Leave Us was built from the decomp with a 0x1070-byte makerom, so the canonical signature misses it.
-        byte[] rom = TestData.ReadOrSkip(@"F:\Rom Hacks\Zelda\Ocarina of Time\Don't Leave Us\Don't Leave Us.z64");
+        byte[] rom = TestData.ReadOrSkip(@"{prepatched}\Ocarina of Time\Don't Leave Us\Don't Leave Us.z64");
         var table = DmaTable.Find(rom);
         Assert.NotNull(table);
         Assert.Equal(0x1070u, table.Entries[0].VromEnd);
@@ -113,7 +113,7 @@ public class RomStructureTests(ITestOutputHelper output)
     public void DmaTable_UnsupportedCompressionIsReported()
     {
         // The Spaceworld '97 hack stores its files LZO-compressed ("LZO0") instead of Yaz0.
-        byte[] rom = TestData.ReadOrSkip(@"F:\Rom Hacks\Zelda\Ocarina of Time\Spaceworld 97 Beta Experience\Spaceworld 97 Beta Experience.z64");
+        byte[] rom = TestData.ReadOrSkip(@"{prepatched}\Ocarina of Time\Spaceworld 97 Beta Experience\Spaceworld 97 Beta Experience.z64");
         var table = DmaTable.Find(rom);
         Assert.NotNull(table);
         var entry = table.Entries.First(e => e.IsCompressed);

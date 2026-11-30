@@ -61,10 +61,10 @@ public class ByteOrderAndHashTests
     }
 
     [Theory]
-    [InlineData(@"F:\Rom Hacks\_base\Legend of Zelda, The - Ocarina of Time (USA).z64", ByteOrder.BigEndian, 0xcd16c529u)]
-    [InlineData(@"F:\Rom Hacks\_base\Legend of Zelda, The - Majora's Mask (USA).z64", ByteOrder.BigEndian, 0xb428d8a7u)]
-    [InlineData(TestData.OotEuropeV64Path, ByteOrder.ByteSwapped, 0x946fd0f7u)]
-    [InlineData(TestData.MqDebugPath, ByteOrder.BigEndian, 0x62f92704u)]
+    [InlineData(@"{base}\Legend of Zelda, The - Ocarina of Time (USA).z64", ByteOrder.BigEndian, 0xcd16c529u)]
+    [InlineData(@"{base}\Legend of Zelda, The - Majora's Mask (USA).z64", ByteOrder.BigEndian, 0xb428d8a7u)]
+    [InlineData(@"{other}\Legend of Zelda, The - Ocarina of Time (Europe) (En,Fr,De).n64", ByteOrder.ByteSwapped, 0x946fd0f7u)]
+    [InlineData(@"{other}\Legend of Zelda, The - Ocarina of Time - Master Quest (USA) (Debug) (GameCube).z64", ByteOrder.BigEndian, 0x62f92704u)]
     public void Detect_RealRoms(string path, ByteOrder expected, uint bigEndianCrc)
     {
         byte[] data = TestData.LoadOrSkip(path);

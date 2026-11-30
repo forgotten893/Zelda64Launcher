@@ -3,19 +3,28 @@ using System.Collections.Concurrent;
 namespace Zelda64.Rom.Tests;
 
 /// <summary>
-/// Locations of real ROMs and patches on the maintainer's PC. They are never copied into the repository;
-/// tests that need them skip when they are missing.
+/// Locations of real ROMs and patches, taken from environment variables so no local paths live in the repository:
+/// ZELDA64_TEST_BASE (clean USA ROMs, No-Intro names), ZELDA64_TEST_PATCHES (the .bps collection),
+/// ZELDA64_TEST_PREPATCHED (already-patched ROMs, searched recursively) and ZELDA64_TEST_OTHER (other dumps).
+/// ROMs are never copied into the repository; tests that need them skip when they are missing.
 /// </summary>
 internal static class TestData
 {
-    public const string BaseDir = @"F:\Rom Hacks\_base";
-    public const string DownloadsDir = @"F:\Rom Hacks\_downloads";
-    public const string PrePatchedDir = @"F:\Rom Hacks\Zelda";
+    public static readonly string BaseDir = Env("ZELDA64_TEST_BASE");
+    public static readonly string DownloadsDir = Env("ZELDA64_TEST_PATCHES");
+    public static readonly string PrePatchedDir = Env("ZELDA64_TEST_PREPATCHED");
+    public static readonly string OtherDir = Env("ZELDA64_TEST_OTHER");
+
+    private static string Env(string name) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } v ? v : Path.Combine(Path.GetTempPath(), "zelda64-no-test-data");
+
+    /// <summary>Expands {base}, {patches}, {prepatched} and {other} in test paths.</summary>
+    public static string Resolve(string p) => p.Replace("{base}", BaseDir).Replace("{patches}", DownloadsDir)
+        .Replace("{prepatched}", PrePatchedDir).Replace("{other}", OtherDir);
 
     public static readonly string OotUsaPath = Path.Combine(BaseDir, "Legend of Zelda, The - Ocarina of Time (USA).z64");
     public static readonly string MmUsaPath = Path.Combine(BaseDir, "Legend of Zelda, The - Majora's Mask (USA).z64");
-    public const string OotEuropeV64Path = @"F:\Users\user\Downloads\Roms\Legend of Zelda, The - Ocarina of Time (Europe) (En,Fr,De).n64";
-    public const string MqDebugPath = @"F:\PC Ports\Ships of Harkinian MQ\Legend of Zelda, The - Ocarina of Time - Master Quest (USA) (Debug) (GameCube).z64";
+    public static readonly string OotEuropeV64Path = Path.Combine(OtherDir, "Legend of Zelda, The - Ocarina of Time (Europe) (En,Fr,De).n64");
+    public static readonly string MqDebugPath = Path.Combine(OtherDir, "Legend of Zelda, The - Ocarina of Time - Master Quest (USA) (Debug) (GameCube).z64");
 
     private static readonly ConcurrentDictionary<string, byte[]> Cache = new();
     private static readonly Lazy<Dictionary<uint, string>> PrePatchedIndex = new(BuildPrePatchedIndex);
@@ -23,6 +32,7 @@ internal static class TestData
     /// <summary>Reads a file (cached, since the base ROMs are used by many tests) or skips the test.</summary>
     public static byte[] LoadOrSkip(string path)
     {
+        path = Resolve(path);
         Assert.SkipUnless(File.Exists(path), $"Test file not present: {path}");
         return Cache.GetOrAdd(path, File.ReadAllBytes);
     }
@@ -30,6 +40,7 @@ internal static class TestData
     /// <summary>Reads a file without caching (for large one-off files) or skips the test.</summary>
     public static byte[] ReadOrSkip(string path)
     {
+        path = Resolve(path);
         Assert.SkipUnless(File.Exists(path), $"Test file not present: {path}");
         return File.ReadAllBytes(path);
     }
