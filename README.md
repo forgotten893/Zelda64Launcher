@@ -57,7 +57,7 @@ F12 screenshot.
 The players accept `--capture`, `--capture-every`, `--sheet-every`, `--press field:Buttons[:fields][:x,y]`,
 `--benchmark`, `--load-state`, `--save-state-at`, `--state-on-control` and `--exit-after` so behaviour can be checked
 from logs and captured frames; the launcher accepts `--install-hack <oot|mm> <file.bps>...` and a UI `--script`.
-Logs are in `%LOCALAPPDATA%\Zelda64Launcher\logs`. `--widescreen` turns widescreen on for that run (not saved) in a 16:9 window. `--interpolation on|off` overrides frame interpolation for that run. Bisecting switches: `ZELDA64_INTERP_DEBUG=nomodel,nocamera,nofollow,noscroll` turns parts of the interpolation off, `ZELDA64_SKIP_CALLS=first-last` skips draw calls. Debug switches:
+Logs are in `%LOCALAPPDATA%\Zelda64Launcher\logs`. `--widescreen` turns widescreen on for that run (not saved) in a 16:9 window. `--interpolation on|off` overrides frame interpolation for that run. `--warp <hex entrance>` (OoT) starts a scene transition to that entrance once the player has control, e.g. `--warp 00EE` for Kokiri Forest. Bisecting switches: `ZELDA64_INTERP_DEBUG=nomodel,nocamera,nofollow,noscroll` turns parts of the interpolation off, `ZELDA64_SKIP_CALLS=first-last` skips draw calls. Debug switches:
 `ZELDA64_DUMP_TARGET=addr[,addr]` saves those framebuffers' GPU images beside each capture; `ZELDA64_DUMP_TASKS=first-last` writes the draw
 lists of those graphics tasks next to the captures; `ZELDA64_FB_WRITEBACK=1` copies rendered framebuffers back into
 emulated RAM each game frame (experimental, costs a GPU sync).

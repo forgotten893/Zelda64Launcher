@@ -18,6 +18,8 @@ public sealed class PlayerOptions
     public bool? Fullscreen;
     /// <summary>Test switch: widescreen on (not saved) in a 16:9 window.</summary>
     public bool Widescreen;
+    /// <summary>Test switch: once the player has control, transition to this entrance (OoT entrance index).</summary>
+    public int? Warp;
     /// <summary>Test switch: frame interpolation forced on/off for this run (not saved).</summary>
     public bool? Interpolation;
     public bool Benchmark;
@@ -54,6 +56,7 @@ public sealed class PlayerOptions
                 case "--windowed": o.Fullscreen = false; break;
                 case "--benchmark": o.Benchmark = true; break;
                 case "--widescreen": o.Widescreen = true; break;
+                case "--warp": o.Warp = Convert.ToInt32(Next(), 16); break;
                 case "--interpolation": o.Interpolation = Next() is "on" or "1" or "true"; break;
                 case "--sheet-every": o.SheetEvery = int.Parse(Next()); break;
                 case "--load-state": o.LoadState = Next(); break;
@@ -153,6 +156,7 @@ public static class GamePlayer
         // Frames replaced by a newer one before they were drawn still get drawn (offscreen), in order.
         var pendingFrames = new List<DrawFrame>();
         long lastDrawnTask = -1;
+        int warpPlayInits = -1;
         bool noWideCull = Environment.GetEnvironmentVariable("ZELDA64_NO_WIDE_CULL") == "1"; // compare against the 4:3 actor culling
         uint lastExtentHeight = 0;
         string? dumpTargetAt = null;
@@ -398,7 +402,14 @@ public static class GamePlayer
             }
             }
 
-            if (opt.StateOnControl != null && hooks.PlayerHasControl && ran > 0)
+            if (opt.Warp is { } warpTo && hooks.PlayerHasControl && ran > 0)
+            {
+                string? before = hooks.Warp(warpTo);
+                Log.Info(before == null ? "Warp not supported for this game" : $"Warp to entrance 0x{warpTo:X4} at field {machine.Fields} (was: {before})");
+                opt.Warp = null;
+                warpPlayInits = hooks.PlayInits;
+            }
+            if (opt.StateOnControl != null && hooks.PlayerHasControl && ran > 0 && opt.Warp == null && hooks.PlayInits > warpPlayInits)
             {
                 using (var fs = File.Create(opt.StateOnControl)) machine.SaveState(fs);
                 WritePlay(opt.StateOnControl, hooks.Play);

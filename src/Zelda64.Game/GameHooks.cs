@@ -87,6 +87,20 @@ public sealed class GameHooks
     /// <summary>Calls of the actor culling test seen (diagnostics).</summary>
     public long CullingTests { get; private set; }
 
+    /// <summary>Testing: start a scene transition to an entrance, as a door or loading zone would
+    /// (PlayState.transitionTrigger = TRANS_TRIGGER_START, PlayState.nextEntranceIndex). OoT only for now.
+    /// Returns a description of the fields before writing (for checking the offsets), or null if unsupported.</summary>
+    public string? Warp(int entrance)
+    {
+        if (_game.Id != "oot" || Play == 0) return null;
+        uint trig = (Play + 0x11E15) & 0x7FFFFF, next = (Play + 0x11E1A) & 0x7FFFFF;
+        var ram = _m.Rdram;
+        string before = $"transitionTrigger {(sbyte)ram[trig]}, nextEntranceIndex 0x{BinaryPrimitives.ReadUInt16BigEndian(ram.AsSpan((int)next)):X4}";
+        BinaryPrimitives.WriteUInt16BigEndian(ram.AsSpan((int)next), (ushort)entrance);
+        ram[trig] = 0x14; // TRANS_TRIGGER_START
+        return before;
+    }
+
     /// <summary>Actor_CullingVolumeTest(play, actor, Vec3f* projPos, f32 projW) of the retail games.</summary>
     public uint ActorCullingVolumeTest => _game.Id == "oot" ? 0x800249DCu : 0x800BA2FCu;
 
